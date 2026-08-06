@@ -1,0 +1,16 @@
+{
+    "server": "http://localhost:9000",
+    "timeout": 120,
+    "verbose": false,
+    "ssh_tunnel": {
+        "enabled": false,
+        "ssh_host": "labinzhao-any1.devcloud.woa.com",
+        "ssh_port": 22,
+        "ssh_user": "root",
+        "remote_host": "127.0.0.1",
+        "remote_port": 9000,
+        "local_port": 9000,
+        "ssh_key": null,
+        "extra_args": []
+    }
+}
