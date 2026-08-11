@@ -1,0 +1,16 @@
+package com.labin.kerneldbg.ui.theme
+import androidx.compose.ui.graphics.Color
+val Green50 = Color(0xFFF0FAF4)
+val Green100 = Color(0xFFDDF4E6)
+val Green200 = Color(0xFFBDE8CE)
+val Green500 = Color(0xFF41B96F)
+val Green600 = Color(0xFF269E59)
+val Green700 = Color(0xFF197D45)
+val Green800 = Color(0xFF17643B)
+val Green900 = Color(0xFF124F31)
+val AppBackground = Color(0xFFF7FAF8)
+val Ink = Color(0xFF17221B)
+val InkMuted = Color(0xFF65736A)
+val InkFaint = Color(0xFF94A098)
+val Offline = Color(0xFFB7C0BA)
+val CodeBackground = Color(0xFF16251C)

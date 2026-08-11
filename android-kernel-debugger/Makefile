@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+
+obj-m := akdbg.o
+akdbg-y := src/main.o src/ioctl.o src/process.o src/breakpoint.o src/events.o
+
+ccflags-y += -I$(src)/include -Wall
+
+# Usage:
+#   make KDIR=/path/to/android/kernel/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-android- modules
+KDIR ?= ../kernel-headers
+
+.PHONY: all modules clean
+all: modules
+modules:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+clean:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
