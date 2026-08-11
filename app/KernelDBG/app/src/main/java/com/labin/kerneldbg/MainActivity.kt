@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.labin.kerneldbg.ui.theme.*
@@ -61,15 +62,30 @@ private val processes = listOf(
 private fun KernelDebuggerApp() {
     var page by remember { mutableStateOf(Page.Home) }
     var rootState by remember { mutableStateOf(RootAccessState.Checking) }
+    var moduleState by remember { mutableStateOf<KernelModuleState>(KernelModuleState.Checking) }
     var listening by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val requestRoot: () -> Unit = {
         scope.launch {
             rootState = RootAccessState.Checking
             rootState = RootAccess.request()
         }
     }
-    LaunchedEffect(Unit) { requestRoot() }
+    val installModule: () -> Unit = {
+        scope.launch {
+            if (rootState != RootAccessState.Granted) {
+                moduleState = KernelModuleState.Failed("请先获取 Root 权限")
+            } else {
+                moduleState = KernelModuleState.Installing
+                moduleState = KernelModuleManager.install(context.applicationContext)
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        requestRoot()
+        moduleState = KernelModuleManager.check()
+    }
     Scaffold(
         containerColor = AppBackground,
         bottomBar = {
@@ -93,7 +109,7 @@ private fun KernelDebuggerApp() {
         Column(Modifier.fillMaxSize().padding(insets)) {
             Header(page)
             when (page) {
-                Page.Home -> HomePage(rootState, requestRoot, { page = it })
+                Page.Home -> HomePage(rootState, moduleState, requestRoot, installModule, { page = it })
                 Page.Apps -> AppsPage()
                 Page.Processes -> ProcessesPage()
                 Page.Link -> LinkPage(listening) { listening = true }
@@ -120,7 +136,13 @@ private fun Header(page: Page) {
 }
 
 @Composable
-private fun HomePage(rootState: RootAccessState, onRoot: () -> Unit, navigate: (Page) -> Unit) {
+private fun HomePage(
+    rootState: RootAccessState,
+    moduleState: KernelModuleState,
+    onRoot: () -> Unit,
+    onInstallModule: () -> Unit,
+    navigate: (Page) -> Unit
+) {
     LazyColumn(contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(13.dp)) {
         item { Title("设备控制台", "准备调试环境并选择目标应用") }
         item {
@@ -159,8 +181,11 @@ private fun HomePage(rootState: RootAccessState, onRoot: () -> Unit, navigate: (
             }
         }
         item {
+            ModuleCard(moduleState, rootState == RootAccessState.Granted, onInstallModule)
+        }
+        item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatusCard("内核模块", "未检测", Modifier.weight(1f))
+                StatusCard("内核模块", if (moduleState is KernelModuleState.Ready) "已就绪" else "未就绪", Modifier.weight(1f))
                 StatusCard("电脑调试器", "未连接", Modifier.weight(1f))
             }
         }
@@ -173,6 +198,62 @@ private fun HomePage(rootState: RootAccessState, onRoot: () -> Unit, navigate: (
         }
         item { Action("⌁", "连接电脑端", "通过 ADB 转发自动握手", { navigate(Page.Link) }, Modifier.fillMaxWidth()) }
         item { Notice("当前为 UI 原型", "Root、应用/进程读取和 IOCTL 通信尚未启用，页面数据均为演示数据。") }
+    }
+}
+
+@Composable
+private fun ModuleCard(state: KernelModuleState, rootGranted: Boolean, onInstall: () -> Unit) {
+    val ready = state is KernelModuleState.Ready
+    ElevatedCard(
+        colors = CardDefaults.elevatedCardColors(containerColor = Color.White),
+        shape = RoundedCornerShape(18.dp)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Dot(ready)
+                Spacer(Modifier.width(9.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("AKDBG 内核模块", color = Ink, fontWeight = FontWeight.Bold)
+                    Text(
+                        when (state) {
+                            KernelModuleState.Checking -> "正在检测 /proc/modules…"
+                            KernelModuleState.NotInstalled -> "尚未加载"
+                            KernelModuleState.Installing -> "正在调用 init_module 加载…"
+                            KernelModuleState.Ready -> "模块已加载，调试接口已就绪"
+                            is KernelModuleState.Failed -> state.summary
+                        },
+                        color = if (ready) Green700 else InkMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+            if (state is KernelModuleState.NotInstalled || state is KernelModuleState.Failed) {
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = onInstall,
+                    enabled = rootGranted,
+                    colors = ButtonDefaults.buttonColors(containerColor = Green700),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text(if (rootGranted) "安装并加载模块" else "请先获取 Root 权限") }
+            }
+            if (state is KernelModuleState.Failed) {
+                if (state.detail.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(state.detail, color = Color(0xFF9A3E32), fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("可能原因", color = Ink, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Text(
+                    "• 模块与当前内核版本或 ABI 不匹配\n" +
+                        "• 内核禁用了模块加载，或签名/CFI 校验失败\n" +
+                        "• SELinux 阻止 su 读取模块文件\n" +
+                        "• 模块已存在、依赖符号缺失或硬件断点功能不可用",
+                    color = InkMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 17.sp
+                )
+            }
+        }
     }
 }
 

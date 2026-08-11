@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/cred.h>
 #include <linux/mm.h>
-#include <linux/ptrace.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -10,7 +9,8 @@
 
 int akdbg_authorize_task(struct task_struct *task)
 {
-	if (!task || !ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS))
+	/* The ioctl entry point and device mode restrict this interface to root. */
+	if (!task || !capable(CAP_SYS_PTRACE))
 		return -EACCES;
 	return 0;
 }

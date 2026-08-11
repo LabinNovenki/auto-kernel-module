@@ -37,6 +37,11 @@ static struct miscdevice akdbg_device = {
 
 static int __init akdbg_init(void)
 {
+	int ret;
+
+	ret = akdbg_symbols_init();
+	if (ret)
+		return ret;
 	akdbg_events_init();
 	return misc_register(&akdbg_device);
 }

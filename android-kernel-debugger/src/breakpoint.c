@@ -79,7 +79,7 @@ int akdbg_set_breakpoint(struct akdbg_breakpoint_request *req)
 		list_for_each_entry(it, &breakpoints, node) count++;
 		if (count >= AKDBG_MAX_BREAKPOINTS) { ret = -ENOSPC; goto out_unlock; }
 	}
-	slot->event = register_user_hw_breakpoint(&attr, akdbg_bp_hit, slot, task);
+	slot->event = akdbg_register_task_breakpoint(&attr, akdbg_bp_hit, slot, task);
 	if (IS_ERR(slot->event)) {
 		ret = PTR_ERR(slot->event);
 		goto out_unlock;
@@ -106,7 +106,7 @@ int akdbg_clear_breakpoint(u32 handle)
 	list_for_each_entry_safe(slot, tmp, &breakpoints, node) {
 		if (slot->handle != handle) continue;
 		list_del(&slot->node);
-		unregister_hw_breakpoint(slot->event);
+		akdbg_unregister_task_breakpoint(slot->event);
 		kfree(slot);
 		ret = 0;
 		break;
@@ -121,7 +121,7 @@ void akdbg_clear_all_breakpoints(void)
 	mutex_lock(&breakpoints_lock);
 	list_for_each_entry_safe(slot, tmp, &breakpoints, node) {
 		list_del(&slot->node);
-		unregister_hw_breakpoint(slot->event);
+		akdbg_unregister_task_breakpoint(slot->event);
 		kfree(slot);
 	}
 	mutex_unlock(&breakpoints_lock);

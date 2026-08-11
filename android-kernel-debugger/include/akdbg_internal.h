@@ -31,6 +31,11 @@ int akdbg_query_address(struct akdbg_address_info *req);
 int akdbg_set_breakpoint(struct akdbg_breakpoint_request *req);
 int akdbg_clear_breakpoint(u32 handle);
 void akdbg_clear_all_breakpoints(void);
+int akdbg_symbols_init(void);
+struct perf_event *akdbg_register_task_breakpoint(
+	struct perf_event_attr *attr, perf_overflow_handler_t handler,
+	void *context, struct task_struct *task);
+void akdbg_unregister_task_breakpoint(struct perf_event *event);
 
 void akdbg_event_push(const struct akdbg_event *event);
 ssize_t akdbg_event_read(char __user *buf, size_t count, bool nonblock);
