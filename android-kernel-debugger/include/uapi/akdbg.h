@@ -6,7 +6,7 @@
 #include <linux/types.h>
 
 #define AKDBG_PROTOCOL_MAGIC ((__u64)0x4b444247deadbeefULL)
-#define AKDBG_ABI_VERSION 5
+#define AKDBG_ABI_VERSION 6
 #define AKDBG_IOC_MAGIC 0xDB
 #define AKDBG_MAX_READ (256U * 1024U)
 #define AKDBG_COMM_LEN 16
@@ -18,6 +18,7 @@
 #define AKDBG_EVENT_EARLY_STOP (1U << 3)
 #define AKDBG_EVENT_AUTO_RESUMED (1U << 4)
 #define AKDBG_EVENT_WATCH_EXPIRED (1U << 5)
+#define AKDBG_EVENT_EXTERNAL_DEBUGGER_HANDOFF (1U << 6)
 
 #define AKDBG_FEATURE_MEMORY (1U << 0)
 #define AKDBG_FEATURE_PROCESS_INFO (1U << 1)
@@ -25,9 +26,12 @@
 #define AKDBG_FEATURE_REGISTER_SNAPSHOT (1U << 3)
 #define AKDBG_FEATURE_EXECUTION_CONTROL (1U << 4)
 #define AKDBG_FEATURE_EARLY_ATTACH (1U << 5)
+#define AKDBG_FEATURE_EXTERNAL_DEBUGGER_HANDOFF (1U << 6)
 
 #define AKDBG_CLEAR_PRESERVE_STOPPED (1U << 0)
 #define AKDBG_CLEAR_STOP_RETAINED (1U << 1)
+
+#define AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER (1U << 0)
 
 enum akdbg_command {
 	AKDBG_CMD_GET_VERSION = 1,
@@ -146,6 +150,8 @@ struct akdbg_watch_request {
 	__u32 uid;
 	__u32 timeout_ms;
 	__u32 handle;
+	__u32 flags;
+	__u32 reserved;
 	char pattern[AKDBG_WATCH_PATTERN_LEN];
 };
 

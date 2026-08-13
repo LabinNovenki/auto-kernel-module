@@ -136,7 +136,7 @@ public sealed class DeviceIntegrationTests
     }
 
     [Fact]
-    public async Task Exec_watch_stops_before_user_code_and_remains_debuggable_when_explicitly_enabled()
+    public async Task Exec_watch_stops_before_user_code_and_remains_debuggable_when_handoff_is_disabled()
     {
         if (Environment.GetEnvironmentVariable("AKDBG_EARLY_ATTACH_SMOKE") != "1") return;
         var bridge = Environment.GetEnvironmentVariable("AKDBG_BRIDGE_PATH")
@@ -145,11 +145,12 @@ public sealed class DeviceIntegrationTests
         await using var session = await DebugSession.CreateAsync(bridge);
         var hits = Channel.CreateUnbounded<BreakpointHit>();
         session.BreakpointHit += hit => hits.Writer.TryWrite(hit);
-        var device = (await session.ListDevicesAsync()).Single(value => value.State == DeviceState.Device);
+        var device = await RequireAuthorizedDeviceAsync(session);
         await session.ConnectAsync(device.Serial);
 
         var rule = await session.AddWatchAsync(
             EarlyAttachWatchType.NativeExec, uint.MaxValue, 1_000, "true");
+        Assert.False(rule.AllowExternalDebuggerHandoff);
         Assert.Contains(await session.ListWatchesAsync(), value => value.Id == rule.Id);
 
         using var target = new System.Diagnostics.Process
@@ -189,6 +190,99 @@ public sealed class DeviceIntegrationTests
         Assert.DoesNotContain(await session.ListWatchesAsync(), value => value.Id == rule.Id);
     }
 
+    [Fact]
+    public async Task Frida_attach_hands_an_early_stop_to_native_ptrace_when_explicitly_enabled()
+    {
+        if (Environment.GetEnvironmentVariable("AKDBG_EXTERNAL_HANDOFF_SMOKE") != "1") return;
+        var bridge = Environment.GetEnvironmentVariable("AKDBG_BRIDGE_PATH")
+            ?? throw new InvalidOperationException("AKDBG_BRIDGE_PATH is required for external-debugger handoff testing");
+        var adb = Environment.GetEnvironmentVariable("AKDBG_ADB_PATH") ?? "adb";
+        var frida = Environment.GetEnvironmentVariable("AKDBG_FRIDA_PATH") ?? "frida";
+
+        await using var session = await DebugSession.CreateAsync(bridge);
+        var hits = Channel.CreateUnbounded<BreakpointHit>();
+        session.BreakpointHit += hit => hits.Writer.TryWrite(hit);
+        var device = await RequireAuthorizedDeviceAsync(session);
+        await session.ConnectAsync(device.Serial);
+
+        const string packageName = "com.android.camera";
+        await RunProcessCheckedAsync(
+            adb, TimeSpan.FromSeconds(8), "-s", device.Serial, "shell",
+            "am", "force-stop", packageName);
+
+        var rule = await session.AddWatchAsync(
+            EarlyAttachWatchType.ProcessName, uint.MaxValue, 10_000, packageName,
+            allowExternalDebuggerHandoff: true);
+        BreakpointHit? stopped = null;
+        using var target = StartProcess(
+            adb, "-s", device.Serial, "shell", "monkey", "-p", packageName, "1");
+        try
+        {
+            stopped = await ReadHitAsync(hits.Reader, rule.Id, TimeSpan.FromSeconds(8));
+            Assert.True(stopped.IsEarlyStop);
+            Assert.True(stopped.IsStopped);
+
+            using var attach = StartProcess(
+                frida, "-U", "-p", stopped.Pid.ToString(), "-q", "-e", "Process.id");
+            await attach.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            var attachOutput = await attach.StandardOutput.ReadToEndAsync();
+            var attachError = await attach.StandardError.ReadToEndAsync();
+            Assert.True(attach.ExitCode == 0,
+                $"Frida attach failed with exit code {attach.ExitCode}: {attachError}{attachOutput}");
+
+            var handoff = await ReadHitAsync(
+                hits.Reader, rule.Id, TimeSpan.FromSeconds(8),
+                hit => hit.IsExternalDebuggerHandoff);
+            Assert.True(handoff.IsEarlyStop);
+            Assert.True(handoff.IsExternalDebuggerHandoff);
+            Assert.False(handoff.IsStopped);
+            Assert.Equal(stopped.Pid, handoff.Pid);
+            Assert.Equal(stopped.Tid, handoff.Tid);
+        }
+        finally
+        {
+            if (stopped is not null)
+            {
+                try
+                {
+                    await session.ResumeBreakpointAsync(
+                        rule.Id, stopped.Tid, BreakpointResumeAction.Continue);
+                }
+                catch { }
+            }
+            try { await session.ClearWatchAsync(rule.Id); } catch { }
+            try { await target.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            try
+            {
+                await RunProcessCheckedAsync(
+                    adb, TimeSpan.FromSeconds(5), "-s", device.Serial,
+                    "shell", "am", "force-stop", packageName);
+            }
+            catch { }
+        }
+    }
+
+    private static async Task<AdbDevice> RequireAuthorizedDeviceAsync(DebugSession session)
+    {
+        IReadOnlyList<AdbDevice> discovered = [];
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            discovered = await session.ListDevicesAsync();
+            var authorized = discovered.Where(value => value.State == DeviceState.Device).ToArray();
+            if (authorized.Length == 1) return authorized[0];
+            if (authorized.Length > 1)
+                throw new InvalidOperationException(
+                    $"More than one authorized ADB device is connected: {string.Join(", ", authorized.Select(value => value.Serial))}");
+            await Task.Delay(200);
+        }
+
+        var details = discovered.Count == 0
+            ? "none"
+            : string.Join(", ", discovered.Select(value => $"{value.Serial}={value.StateText}"));
+        throw new InvalidOperationException(
+            $"No authorized ADB device is connected (discovered: {details}; AKDBG_ADB_PATH={Environment.GetEnvironmentVariable("AKDBG_ADB_PATH") ?? "auto"})");
+    }
+
     private static ulong ParseAddress(string variable)
     {
         var text = Environment.GetEnvironmentVariable(variable)
@@ -199,13 +293,43 @@ public sealed class DeviceIntegrationTests
     private static async Task<BreakpointHit> ReadHitAsync(
         ChannelReader<BreakpointHit> reader,
         uint logicalId,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        Func<BreakpointHit, bool>? predicate = null)
     {
         using var cancellation = new CancellationTokenSource(timeout);
         while (await reader.WaitToReadAsync(cancellation.Token))
             while (reader.TryRead(out var hit))
-                if (hit.LogicalId == logicalId)
+                if (hit.LogicalId == logicalId && (predicate is null || predicate(hit)))
                     return hit;
         throw new TimeoutException("The hardware breakpoint was not hit");
+    }
+
+    private static System.Diagnostics.Process StartProcess(string fileName, params string[] arguments)
+    {
+        var process = new System.Diagnostics.Process
+        {
+            StartInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = fileName,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            },
+        };
+        foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
+        Assert.True(process.Start(), $"Unable to start {fileName}");
+        return process;
+    }
+
+    private static async Task RunProcessCheckedAsync(
+        string fileName, TimeSpan timeout, params string[] arguments)
+    {
+        using var process = StartProcess(fileName, arguments);
+        await process.WaitForExitAsync().WaitAsync(timeout);
+        var stdout = await process.StandardOutput.ReadToEndAsync();
+        var stderr = await process.StandardError.ReadToEndAsync();
+        Assert.True(process.ExitCode == 0,
+            $"{fileName} exited with code {process.ExitCode}: {stderr}{stdout}");
     }
 }

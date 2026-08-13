@@ -4,6 +4,7 @@
 #include <linux/ktime.h>
 #include <linux/ptrace.h>
 #include <linux/rculist.h>
+#include <linux/sched/jobctl.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/task_work.h>
@@ -39,6 +40,8 @@ static LIST_HEAD(breakpoints);
 static DEFINE_MUTEX(breakpoints_lock);
 static atomic_t next_handle = ATOMIC_INIT(1);
 static atomic64_t next_sequence = ATOMIC64_INIT(0);
+
+#define AKDBG_HANDOFF_POLL_MS 50U
 
 void akdbg_event_push_watch_expired(u32 rule_handle)
 {
@@ -112,15 +115,130 @@ static void akdbg_retire_removed_slot(struct akdbg_breakpoint *slot)
 	mutex_unlock(&breakpoints_lock);
 }
 
+/*
+ * PTRACE_SEIZE does not stop a task.  PTRACE_INTERRUPT subsequently sets
+ * JOBCTL_TRAP_STOP, while the legacy PTRACE_ATTACH path installs a private
+ * SIGSTOP.  Neither operation wakes our TASK_KILLABLE wait, because ptrace
+ * deliberately wakes stopped/traced states.  Poll these task-owned fields at
+ * a low frequency and hand execution back to the native ptrace state machine.
+ *
+ * Requiring both a live ptrace parent and the request specific to that attach
+ * path is important: an unrelated SIGSTOP must never release an AKDBG stop.
+ */
+static bool akdbg_external_debugger_stop_pending(struct task_struct *task)
+{
+	struct task_struct *tracer;
+	struct sighand_struct *sighand;
+	unsigned long irq_flags;
+	unsigned long ptrace_flags;
+	bool has_tracer = false;
+	bool sigstop_pending = false;
+
+	ptrace_flags = READ_ONCE(task->ptrace);
+	if (!(ptrace_flags & PT_PTRACED))
+		return false;
+
+	rcu_read_lock();
+	tracer = ptrace_parent(task);
+	if (tracer && pid_alive(tracer))
+		has_tracer = true;
+	rcu_read_unlock();
+	if (!has_tracer)
+		return false;
+
+	/* PTRACE_INTERRUPT on a seized tracee requests this exact trap. */
+	if (ptrace_flags & PT_SEIZED)
+		return (READ_ONCE(task->jobctl) & JOBCTL_TRAP_STOP) != 0;
+
+	/* Legacy PTRACE_ATTACH queues a task-private SIGSTOP. */
+	sighand = READ_ONCE(task->sighand);
+	if (!sighand)
+		return false;
+	spin_lock_irqsave(&sighand->siglock, irq_flags);
+	sigstop_pending = sigismember(&task->pending.signal, SIGSTOP);
+	spin_unlock_irqrestore(&sighand->siglock, irq_flags);
+	return sigstop_pending;
+}
+
+static bool akdbg_try_external_debugger_handoff(
+	struct akdbg_breakpoint *slot)
+{
+	struct akdbg_event event;
+	bool handoff = false;
+	bool retire = false;
+
+	if (!(slot->watch_flags & AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER) ||
+	    !akdbg_external_debugger_stop_pending(current))
+		return false;
+
+	mutex_lock(&slot->control_lock);
+	/* Recheck after serialization with Resume, Clear and file teardown. */
+	if (!atomic_read(&slot->detached) &&
+	    atomic_read(&slot->state) == AKDBG_BP_STOPPED &&
+	    akdbg_external_debugger_stop_pending(current)) {
+		atomic_set(&slot->state, AKDBG_BP_DISABLED);
+		retire = atomic_read(&slot->removed) != 0;
+		handoff = true;
+	}
+	mutex_unlock(&slot->control_lock);
+	if (!handoff)
+		return false;
+
+	/* STOPPED is intentionally absent: AKDBG no longer owns this stop. */
+	akdbg_capture_event(slot, task_pt_regs(current), &event);
+	event.event_flags |= AKDBG_EVENT_EXTERNAL_DEBUGGER_HANDOFF |
+		AKDBG_EVENT_BREAKPOINT_DISABLED;
+	akdbg_event_push(&event);
+	if (retire)
+		akdbg_retire_removed_slot(slot);
+	return true;
+}
+
 static void akdbg_wait_and_resume(struct akdbg_breakpoint *slot)
 {
 	struct akdbg_event event;
 	bool retire = false;
 	bool timed_out = false;
+	bool allow_handoff;
+	unsigned long deadline = 0;
 	long wait_ret;
 	int action;
 
-	if (slot->timeout_ms) {
+	allow_handoff = (slot->watch_flags &
+		AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER) != 0;
+	if (allow_handoff) {
+		if (slot->timeout_ms)
+			deadline = jiffies + msecs_to_jiffies(slot->timeout_ms);
+		for (;;) {
+			unsigned long poll_jiffies =
+				msecs_to_jiffies(AKDBG_HANDOFF_POLL_MS);
+
+			if (deadline) {
+				if (time_after_eq(jiffies, deadline)) {
+					wait_ret = 0;
+					break;
+				}
+				poll_jiffies = min(poll_jiffies,
+						   deadline - jiffies);
+			}
+			wait_ret = wait_event_killable_timeout(slot->resume_wait,
+				atomic_read(&slot->detached) ||
+				atomic_read(&slot->state) != AKDBG_BP_STOPPED ||
+				akdbg_external_debugger_stop_pending(current),
+				max_t(unsigned long, poll_jiffies, 1));
+			if (atomic_read(&slot->detached) || wait_ret < 0)
+				return;
+			if (akdbg_try_external_debugger_handoff(slot))
+				return;
+			if (atomic_read(&slot->state) != AKDBG_BP_STOPPED)
+				break;
+			/* A poll elapsed, or the tracer raced with detach. */
+			if (deadline && time_after_eq(jiffies, deadline)) {
+				wait_ret = 0;
+				break;
+			}
+		}
+	} else if (slot->timeout_ms) {
 		wait_ret = wait_event_killable_timeout(slot->resume_wait,
 			atomic_read(&slot->detached) ||
 			atomic_read(&slot->state) != AKDBG_BP_STOPPED,
@@ -149,8 +267,8 @@ static void akdbg_wait_and_resume(struct akdbg_breakpoint *slot)
 			akdbg_event_push(&event);
 			if (retire)
 				akdbg_retire_removed_slot(slot);
+			return;
 		}
-		return;
 	}
 	if (wait_ret < 0)
 		return;
@@ -269,7 +387,8 @@ out:
 struct akdbg_breakpoint *akdbg_prepare_watch_stop(struct file *owner,
 						 u32 rule_handle,
 						 u32 stop_reason,
-						 u32 timeout_ms)
+						 u32 timeout_ms,
+						 u32 watch_flags)
 {
 	struct akdbg_breakpoint *slot;
 	unsigned int count = 0;
@@ -289,6 +408,7 @@ struct akdbg_breakpoint *akdbg_prepare_watch_stop(struct file *owner,
 	slot->rule_handle = rule_handle;
 	slot->stop_reason = stop_reason;
 	slot->timeout_ms = timeout_ms;
+	slot->watch_flags = watch_flags;
 	atomic_set(&slot->state, AKDBG_BP_STOPPED);
 	atomic_set(&slot->detached, 0);
 	atomic_set(&slot->removed, 1);

@@ -42,6 +42,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     private int _hitDrainScheduled;
     private int _pendingHitCount;
     private int _droppedHitCount;
+    private long _highestObservedBreakpointSequence;
+    private ulong _startupStatusEventSequence;
 
     public BulkObservableCollection<AdbDevice> Devices { get; } = [];
     public BulkObservableCollection<ProcessSummary> Processes { get; } = [];
@@ -227,6 +229,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] public partial string StartupWatchPattern { get; set; } = "";
     [ObservableProperty] public partial string StartupWatchUid { get; set; } = "*";
     [ObservableProperty] public partial int StartupWatchTimeoutSeconds { get; set; } = 60;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StartupExternalDebuggerHandoffStatus))]
+    public partial bool StartupAllowExternalDebuggerHandoff { get; set; }
     [ObservableProperty] public partial string StartupWatchStatus { get; set; } = "尚未设置启动监听规则";
 
     [ObservableProperty]
@@ -280,7 +285,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public string MemorySearchFoundText => $"Found:{MemorySearchResults.Count}";
     public string DebugExecutionStatus => LatestBreakpointHit is null
         ? "等待断点命中"
-        : $"{(IsExecutionStopped
+        : $"{(LatestBreakpointHit.IsExternalDebuggerHandoff
+            ? "已移交外部调试器控制"
+            : IsExecutionStopped
             ? IsLatestBreakpointRemoved ? "断点已取消，线程仍暂停" : LatestBreakpointHit.StateText
             : "线程已恢复")}" +
           $" · #{LatestBreakpointHit.Sequence} · TID {LatestBreakpointHit.Tid} · PC {LatestBreakpointHit.PcText}";
@@ -309,6 +316,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public string BreakpointCapacityText => BreakpointAllThreads
         ? $"将使用 {Math.Max(1, Threads.Count)} 个硬件断点项"
         : "将使用 1 个硬件断点项";
+    public string StartupExternalDebuggerHandoffStatus => StartupAllowExternalDebuggerHandoff
+        ? "已开启：检测到外部调试器的 SIGSTOP / ptrace stop 后，将暂停控制权移交给 Linux ptrace。"
+        : "已关闭（默认）：启动命中后仍由 KernelDBG 独占暂停控制。";
 
     public MainViewModel(string? bridgePath = null)
     {
@@ -460,14 +470,15 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
     [RelayCommand]
     private async Task RefreshStartupRulesAsync()
-        => await RunAsync("正在刷新启动监听规则", RefreshStartupRulesCoreAsync);
+        => await RunAsync("正在刷新启动监听规则", () => RefreshStartupRulesCoreAsync());
 
-    private async Task RefreshStartupRulesCoreAsync()
+    private async Task RefreshStartupRulesCoreAsync(bool updateStatus = true)
     {
         Replace(StartupRules, await RequireSession().ListWatchesAsync());
-        StartupWatchStatus = StartupRules.Count == 0
-            ? "尚未设置启动监听规则"
-            : $"{StartupRules.Count} 条规则 · {StartupRules.Count(value => !value.Matched)} 条正在监听";
+        if (updateStatus)
+            StartupWatchStatus = StartupRules.Count == 0
+                ? "尚未设置启动监听规则"
+                : $"{StartupRules.Count} 条规则 · {StartupRules.Count(value => !value.Matched)} 条正在监听";
     }
 
     [RelayCommand]
@@ -491,9 +502,13 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                 SelectedStartupWatchType.Type,
                 uid,
                 checked((uint)StartupWatchTimeoutSeconds * 1000),
-                pattern);
+                pattern,
+                allowExternalDebuggerHandoff: StartupAllowExternalDebuggerHandoff);
             StartupRules.Insert(0, rule);
-            StartupWatchStatus = $"规则 #{rule.Id} 正在监听；命中后会自动打开进程并暂停";
+            var handoffStatus = rule.AllowExternalDebuggerHandoff
+                ? "已开启外部调试器接管。"
+                : "保持由 KernelDBG 独占暂停控制。";
+            StartupWatchStatus = $"规则 #{rule.Id} 正在监听；命中后会自动打开进程并暂停。{handoffStatus}";
         });
     }
 
@@ -568,9 +583,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         finally { _processOpenLoopActive = false; }
     }
 
-    private async Task OpenProcessCoreAsync(ProcessSummary process)
+    private async Task OpenProcessCoreAsync(ProcessSummary process, int? preserveBreakpointPid = null)
     {
-        ClearProcessContext();
+        ClearProcessContext(preserveBreakpointPid);
         var session = RequireSession();
         var metadata = await session.OpenProcessAsync(process.Pid, process.StartTimeTicks);
 
@@ -1342,8 +1357,11 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         {
             new("通用", "PC", hit.PcText, "program counter"),
             new("通用", "SP", hit.SpText, "stack pointer"),
-            new("状态", "Target", IsExecutionStopped ? "stopped" : "running",
-                IsExecutionStopped ? hit.StateText : "线程已恢复执行"),
+            new("状态", "Target",
+                hit.IsExternalDebuggerHandoff ? "external" : IsExecutionStopped ? "stopped" : "running",
+                hit.IsExternalDebuggerHandoff
+                    ? "执行控制权已移交给外部调试器"
+                    : IsExecutionStopped ? hit.StateText : "线程已恢复执行"),
         };
 
         if (hit.HasRegisterSnapshot)
@@ -1433,6 +1451,15 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
     private void OnBreakpointHit(BreakpointHit hit)
     {
+        ObserveBreakpointSequence(hit.Sequence);
+        if (hit.IsExternalDebuggerHandoff)
+        {
+            Dispatcher.UIThread.Post(() => SetStartupEventStatus(
+                hit.Sequence,
+                $"规则 #{hit.LogicalId} 已将 PID {hit.Pid} / TID {hit.Tid} 的执行控制权移交给外部调试器"));
+            EnqueueBreakpointHit(hit);
+            return;
+        }
         if (hit.IsEarlyStop && hit.IsStopped && !hit.IsAutoResumed)
         {
             Dispatcher.UIThread.Post(() => _ = HandleEarlyStopAsync(hit));
@@ -1479,12 +1506,14 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             if (target is null)
                 throw new InvalidOperationException($"启动监听命中了 PID {hit.Pid}，但无法读取其 /proc 身份；线程仍保持暂停，请重新连接后继续或断开会话以释放");
 
-            await OpenProcessCoreAsync(target);
+            await OpenProcessCoreAsync(target, hit.Pid);
             OpenWorkspaceTab(BreakpointsTab);
             SidebarSection = "launch";
             IsSidebarVisible = true;
-            StartupWatchStatus = $"规则 #{hit.LogicalId} 已命中：{hit.StopReasonText} · PID {hit.Pid} / TID {hit.Tid}";
-            await RefreshStartupRulesCoreAsync();
+            await RefreshStartupRulesCoreAsync(updateStatus: false);
+            SetStartupEventStatus(
+                hit.Sequence,
+                $"规则 #{hit.LogicalId} 已命中：{hit.StopReasonText} · PID {hit.Pid} / TID {hit.Tid}");
             EnqueueBreakpointHit(hit);
         }
         catch (Exception error)
@@ -1514,14 +1543,27 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         StartupWatchStatus = $"规则 #{logicalId} 在等待期内未命中，已自动取消";
     });
 
-    private void ClearProcessContext()
+    private void ClearProcessContext(int? preserveBreakpointPid = null)
     {
+        var preservedLatest = preserveBreakpointPid is int pid && LatestBreakpointHit?.Pid == pid
+            ? LatestBreakpointHit
+            : null;
+        var preservedHits = preserveBreakpointPid is int hitPid
+            ? Hits.Where(value => value.Pid == hitPid).ToArray()
+            : [];
+        var preservedPendingHits = new List<BreakpointHit>();
+        while (_pendingHits.TryDequeue(out var pending))
+            if (preserveBreakpointPid is int pendingPid && pending.Pid == pendingPid)
+                preservedPendingHits.Add(pending);
+        foreach (var pending in preservedPendingHits) _pendingHits.Enqueue(pending);
+        Volatile.Write(ref _pendingHitCount, preservedPendingHits.Count);
+
         Metadata = null;
         Threads.Clear();
         Regions.Clear();
         FilteredRegions.Clear();
         Breakpoints.Clear();
-        Hits.Clear();
+        Hits.ReplaceAll(preservedHits);
         HexRows.Clear();
         DisassemblyLines.Clear();
         RegisterRows.Clear();
@@ -1529,10 +1571,10 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         MetadataRows.Clear();
         AddressInfo = null;
         MemoryResult = null;
-        LatestBreakpointHit = null;
+        LatestBreakpointHit = preservedLatest;
         IsLatestBreakpointRemoved = false;
         _removedBreakpointIds.Clear();
-        IsExecutionStopped = false;
+        IsExecutionStopped = preservedLatest?.IsStopped == true;
         MemoryOffset = "0";
         DisassemblyOffset = "0";
         DisassemblyStatus = "Capstone ARM64 · little endian";
@@ -1550,6 +1592,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
     private void ClearDeviceContext()
     {
+        Interlocked.Exchange(ref _highestObservedBreakpointSequence, 0);
+        _startupStatusEventSequence = 0;
         Connection = null;
         _queuedProcess = null;
         _handledEarlyStops.Clear();
@@ -1757,12 +1801,22 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                 {
                     var ordered = batch.OrderByDescending(value => value.Sequence).ToArray();
                     Hits.PrependRange(ordered, 250);
-                    LatestBreakpointHit = ordered[0];
-                    IsLatestBreakpointRemoved = _removedBreakpointIds.Contains(ordered[0].LogicalId);
-                    IsExecutionStopped = ordered[0].IsStopped;
+                    var newest = ordered[0];
+                    /*
+                     * Early-stop handling opens the process asynchronously.  Its original
+                     * STOPPED event can therefore be enqueued after a later handoff event.
+                     * Never let that older event reclaim execution ownership in the UI.
+                     */
+                    if (newest.Sequence >= HighestObservedBreakpointSequence)
+                    {
+                        LatestBreakpointHit = newest;
+                        IsLatestBreakpointRemoved = _removedBreakpointIds.Contains(newest.LogicalId);
+                        IsExecutionStopped = newest.IsStopped;
+                        DisassemblyStatus = $"{newest.StateText} · {newest.TypeText} · PC {newest.PcText} · TID {newest.Tid}";
+                    }
                     var dropped = Interlocked.Exchange(ref _droppedHitCount, 0);
-                    DisassemblyStatus = $"{ordered[0].StateText} · {ordered[0].TypeText} · PC {ordered[0].PcText} · TID {ordered[0].Tid}" +
-                        (dropped == 0 ? "" : $" · 已丢弃 {dropped} 条过载事件");
+                    if (dropped != 0)
+                        DisassemblyStatus += $" · 已丢弃 {dropped} 条过载事件";
                 }
             });
         }
@@ -1771,6 +1825,29 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             Interlocked.Exchange(ref _hitDrainScheduled, 0);
             if (!_pendingHits.IsEmpty) ScheduleHitDrain();
         }
+    }
+
+    private ulong HighestObservedBreakpointSequence =>
+        unchecked((ulong)Math.Max(0, Volatile.Read(ref _highestObservedBreakpointSequence)));
+
+    private void ObserveBreakpointSequence(ulong sequence)
+    {
+        var candidate = sequence > long.MaxValue ? long.MaxValue : (long)sequence;
+        while (true)
+        {
+            var current = Volatile.Read(ref _highestObservedBreakpointSequence);
+            if (candidate <= current) return;
+            if (Interlocked.CompareExchange(
+                    ref _highestObservedBreakpointSequence, candidate, current) == current)
+                return;
+        }
+    }
+
+    private void SetStartupEventStatus(ulong sequence, string status)
+    {
+        if (sequence < _startupStatusEventSequence) return;
+        _startupStatusEventSequence = sequence;
+        StartupWatchStatus = status;
     }
 
     private static async Task<(T? Value, Exception? Error)> CaptureAsync<T>(Task<T> task) where T : class

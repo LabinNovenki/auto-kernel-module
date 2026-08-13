@@ -29,7 +29,7 @@ internal sealed class BridgeResponseException(int status, string message) : Exce
 internal static class WireProtocol
 {
     public const uint Magic = 0x4742444b;
-    public const ushort Version = 4;
+    public const ushort Version = 5;
     public const int HeaderSize = 32;
     public const int MaxPayload = 8 * 1024 * 1024;
     public const int TokenSize = 32;

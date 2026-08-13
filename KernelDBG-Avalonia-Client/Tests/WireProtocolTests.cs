@@ -1,4 +1,5 @@
 using KernelDBG.Avalonia.Client.Infrastructure.Protocol;
+using KernelDBG.Avalonia.Client.Models;
 using System.Net;
 using System.Net.Sockets;
 
@@ -32,6 +33,28 @@ public sealed class WireProtocolTests
         Assert.Equal(-123, reader.I32());
         Assert.Equal(0xfedcba9876543210ul, reader.U64());
         Assert.Equal("内核调试", reader.String());
+        reader.Done();
+    }
+
+    [Theory]
+    [InlineData(false, 0u)]
+    [InlineData(true, (uint)EarlyAttachWatchFlags.AllowExternalDebuggerHandoff)]
+    public void Startup_watch_wire_flags_preserve_external_debugger_handoff(bool enabled, uint expectedFlags)
+    {
+        var payload = new WireWriter()
+            .U32((uint)EarlyAttachWatchType.ProcessName)
+            .U32(10_000)
+            .U32(60_000)
+            .U32(enabled ? (uint)EarlyAttachWatchFlags.AllowExternalDebuggerHandoff : 0)
+            .String("com.example.target")
+            .Build();
+        var reader = new WireReader(payload);
+
+        Assert.Equal((uint)EarlyAttachWatchType.ProcessName, reader.U32());
+        Assert.Equal(10_000u, reader.U32());
+        Assert.Equal(60_000u, reader.U32());
+        Assert.Equal(expectedFlags, reader.U32());
+        Assert.Equal("com.example.target", reader.String());
         reader.Done();
     }
 

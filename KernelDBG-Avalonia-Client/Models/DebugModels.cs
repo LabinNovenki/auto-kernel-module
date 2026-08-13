@@ -6,6 +6,12 @@ public enum DeviceState { Device, Offline, Unauthorized, Unknown }
 public enum BreakpointType : uint { Execute = 1, Write = 2, ReadWrite = 3 }
 public enum BreakpointResumeAction : uint { Continue = 1, SingleStep = 2 }
 public enum EarlyAttachWatchType : uint { NativeExec = 1, ProcessName = 2, Library = 3 }
+[Flags]
+public enum EarlyAttachWatchFlags : uint
+{
+    None = 0,
+    AllowExternalDebuggerHandoff = 1 << 0,
+}
 public enum EarlyStopReason : uint { None = 0, NativeExec = 1, ProcessName = 2, Library = 3 }
 [Flags]
 public enum BreakpointEventFlags : uint
@@ -16,6 +22,7 @@ public enum BreakpointEventFlags : uint
     SingleStep = 1 << 2,
     EarlyStop = 1 << 3,
     AutoResumed = 1 << 4,
+    ExternalDebuggerHandoff = 1 << 6,
 }
 public enum MemoryReadMethod : uint { Kernel = 1, ProcessVmRead = 2 }
 public enum MemorySearchValueType { Byte, Int16, Int32, Int64, Float, Double, ByteArray, Utf8String }
@@ -41,7 +48,7 @@ public sealed record EarlyAttachWatchTypeChoice(EarlyAttachWatchType Type, strin
 }
 
 public sealed record EarlyAttachRule(
-    uint Id, EarlyAttachWatchType Type, uint Uid, uint TimeoutMs, bool Matched,
+    uint Id, EarlyAttachWatchType Type, uint Uid, uint TimeoutMs, bool AllowExternalDebuggerHandoff, bool Matched,
     int MatchedPid, int MatchedTid, string Pattern)
 {
     public string TypeText => Type switch
@@ -148,6 +155,7 @@ public sealed record BreakpointHit(
     public bool IsSingleStep => EventFlags.HasFlag(BreakpointEventFlags.SingleStep);
     public bool IsEarlyStop => EventFlags.HasFlag(BreakpointEventFlags.EarlyStop);
     public bool IsAutoResumed => EventFlags.HasFlag(BreakpointEventFlags.AutoResumed);
+    public bool IsExternalDebuggerHandoff => EventFlags.HasFlag(BreakpointEventFlags.ExternalDebuggerHandoff);
     public string StopReasonText => StopReason switch
     {
         EarlyStopReason.NativeExec => "程序启动",
@@ -155,7 +163,9 @@ public sealed record BreakpointHit(
         EarlyStopReason.Library => "动态库加载",
         _ => "硬件断点",
     };
-    public string StateText => IsAutoResumed
+    public string StateText => IsExternalDebuggerHandoff
+        ? "执行控制权已移交给外部调试器"
+        : IsAutoResumed
         ? "启动监听超时，线程已自动恢复"
         : IsStopped
             ? IsSingleStep

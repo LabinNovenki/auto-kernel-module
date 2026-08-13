@@ -32,6 +32,7 @@ struct akdbg_breakpoint {
 	u32 rule_handle;
 	u32 stop_reason;
 	u32 timeout_ms;
+	u32 watch_flags;
 	atomic_t state;
 	atomic_t detached;
 	atomic_t removed;
@@ -55,7 +56,8 @@ int akdbg_resume_breakpoint(struct file *owner, u32 handle, u32 action);
 struct akdbg_breakpoint *akdbg_prepare_watch_stop(struct file *owner,
 						 u32 rule_handle,
 						 u32 stop_reason,
-						 u32 timeout_ms);
+						 u32 timeout_ms,
+						 u32 watch_flags);
 void akdbg_run_prepared_watch_stop(struct akdbg_breakpoint *slot);
 void akdbg_clear_file_breakpoints(struct file *owner);
 void akdbg_clear_all_breakpoints(void);

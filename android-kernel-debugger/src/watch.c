@@ -21,6 +21,7 @@ struct akdbg_watch {
 	u32 type;
 	u32 uid;
 	u32 timeout_ms;
+	u32 flags;
 	char pattern[AKDBG_WATCH_PATTERN_LEN];
 	atomic_t armed;
 	atomic_t expired;
@@ -90,14 +91,28 @@ static bool akdbg_watch_name_matches(const struct akdbg_watch *watch,
 				     const char *name, bool task_name)
 {
 	size_t rule_length;
+	size_t task_comm_length;
 
 	if (!name)
 		return false;
 	rule_length = strnlen(watch->pattern, sizeof(watch->pattern));
 	if (!rule_length)
 		return false;
-	if (task_name && rule_length >= TASK_COMM_LEN)
-		return !strncmp(watch->pattern, name, TASK_COMM_LEN - 1);
+	if (task_name && rule_length >= TASK_COMM_LEN) {
+		task_comm_length = strnlen(name, TASK_COMM_LEN);
+		if (task_comm_length != TASK_COMM_LEN - 1)
+			return false;
+		/*
+		 * Linux callers commonly truncate a long comm at the front,
+		 * while Android Runtime keeps the final TASK_COMM_LEN - 1 bytes
+		 * of long package names (for example com.android.camera becomes
+		 * .android.camera).  Accept either representation so a rule can
+		 * use the full process name shown by Android userspace.
+		 */
+		return !memcmp(watch->pattern, name, TASK_COMM_LEN - 1) ||
+			!memcmp(watch->pattern + rule_length -
+				(TASK_COMM_LEN - 1), name, TASK_COMM_LEN - 1);
+	}
 	return strlen(name) == rule_length &&
 		!memcmp(watch->pattern, name, rule_length);
 }
@@ -112,7 +127,7 @@ static void akdbg_watch_work_run(struct callback_head *callback)
 	mutex_lock(&watch_lifecycle_lock);
 	if (!atomic_read(&watch->removed))
 		stop = akdbg_prepare_watch_stop(watch->owner, watch->handle,
-						work->reason, 0);
+						work->reason, 0, watch->flags);
 	mutex_unlock(&watch_lifecycle_lock);
 	if (!IS_ERR_OR_NULL(stop))
 		akdbg_run_prepared_watch_stop(stop);
@@ -225,6 +240,8 @@ int akdbg_add_watch(struct file *owner, struct akdbg_watch_request *request)
 	    request->type > AKDBG_WATCH_LIBRARY ||
 	    request->timeout_ms < AKDBG_WATCH_TIMEOUT_MIN_MS ||
 	    request->timeout_ms > AKDBG_WATCH_TIMEOUT_MAX_MS ||
+	    request->flags & ~AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER ||
+	    request->reserved ||
 	    !memchr(request->pattern, '\0', sizeof(request->pattern)) ||
 	    !request->pattern[0])
 		return -EINVAL;
@@ -237,6 +254,7 @@ int akdbg_add_watch(struct file *owner, struct akdbg_watch_request *request)
 	watch->type = request->type;
 	watch->uid = request->uid;
 	watch->timeout_ms = request->timeout_ms;
+	watch->flags = request->flags;
 	strscpy(watch->pattern, request->pattern, sizeof(watch->pattern));
 	atomic_set(&watch->armed, 1);
 	atomic_set(&watch->expired, 0);

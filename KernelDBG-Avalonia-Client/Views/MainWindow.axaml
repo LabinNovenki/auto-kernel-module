@@ -175,7 +175,7 @@
             </Grid>
 
             <!-- Early-attach startup watches -->
-            <Grid IsVisible="{Binding IsLaunchSidebar}" RowDefinitions="Auto,Auto,Auto,*" IsEnabled="{Binding IsConnected}">
+            <Grid IsVisible="{Binding IsLaunchSidebar}" RowDefinitions="Auto,*" IsEnabled="{Binding IsConnected}">
               <Grid Margin="14,14,14,8" ColumnDefinitions="*,Auto">
                 <StackPanel>
                   <TextBlock Text="启动" Classes="heading" />
@@ -185,58 +185,85 @@
                         Command="{Binding RefreshStartupRulesCommand}" />
               </Grid>
 
-              <Border Grid.Row="1" Margin="12,2,12,10" Classes="card">
-                <StackPanel Spacing="8">
-                  <TextBlock Text="监听规则" FontWeight="Bold" />
-                  <ComboBox ItemsSource="{Binding StartupWatchTypes}" SelectedItem="{Binding SelectedStartupWatchType}" />
-                  <TextBlock Text="{Binding SelectedStartupWatchType.Hint}" Classes="caption" TextWrapping="Wrap" />
-                  <TextBox Text="{Binding StartupWatchPattern, UpdateSourceTrigger=PropertyChanged}"
-                           PlaceholderText="例如 app_process64、com.demo.app、libfoo.so" />
-                  <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
-                    <StackPanel>
-                      <TextBlock Text="UID（* 表示任意）" Classes="caption" />
-                      <TextBox Text="{Binding StartupWatchUid}" />
-                    </StackPanel>
-                    <StackPanel Grid.Column="1">
-                      <TextBlock Text="等待命中超时（秒）" Classes="caption" />
-                      <NumericUpDown Minimum="1" Maximum="300" Increment="1"
-                                     Value="{Binding StartupWatchTimeoutSeconds}" />
-                    </StackPanel>
-                  </Grid>
-                  <Button Content="开始监听" Classes="primary" Command="{Binding AddStartupRuleCommand}" />
-                  <TextBlock Text="{Binding StartupWatchStatus}" Classes="caption" TextWrapping="Wrap" />
-                </StackPanel>
-              </Border>
-
-              <Border Grid.Row="2" Margin="12,0,12,8" Padding="10" CornerRadius="8"
-                      Background="#FFF8E8" BorderBrush="#E9C76A" BorderThickness="1">
-                <TextBlock Text="规则为一次性：超时时仍未命中才会自动取消；一旦命中并暂停，超时不再生效，只能通过继续、单步或断开会话释放线程。"
-                           Foreground="#725515" TextWrapping="Wrap" />
-              </Border>
-
-              <ListBox Grid.Row="3" ItemsSource="{Binding StartupRules}" Background="Transparent" BorderThickness="0"
-                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
-                <ListBox.ItemTemplate>
-                  <DataTemplate x:DataType="model:EarlyAttachRule">
-                    <Border Margin="8,3" Padding="10" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
-                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                        <StackPanel MinWidth="0" Spacing="2">
-                          <TextBlock Text="{Binding Pattern}" Classes="mono" FontWeight="Bold" TextTrimming="CharacterEllipsis"
-                                     ToolTip.Tip="{Binding Pattern}" />
-                          <TextBlock Text="{Binding TypeText}" Foreground="{DynamicResource Green700}" />
-                          <TextBlock Text="{Binding UidText}" Classes="caption" />
-                          <TextBlock Text="{Binding TimeoutText}" Classes="caption" />
-                          <TextBlock Text="{Binding StateText}" Classes="caption" TextWrapping="Wrap" />
+              <!-- Keep the complete launch form reachable when the global font scale is 200%. -->
+              <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                  <Border Margin="12,2,12,10" Classes="card">
+                    <StackPanel Spacing="8">
+                      <TextBlock Text="监听规则" FontWeight="Bold" />
+                      <ComboBox ItemsSource="{Binding StartupWatchTypes}" SelectedItem="{Binding SelectedStartupWatchType}" />
+                      <TextBlock Text="{Binding SelectedStartupWatchType.Hint}" Classes="caption" TextWrapping="Wrap" />
+                      <TextBox Text="{Binding StartupWatchPattern, UpdateSourceTrigger=PropertyChanged}"
+                               PlaceholderText="例如 app_process64、com.demo.app、libfoo.so" />
+                      <StackPanel Spacing="8">
+                        <StackPanel MinWidth="0">
+                          <TextBlock Text="UID（* 表示任意）" Classes="caption" TextWrapping="Wrap" />
+                          <TextBox Text="{Binding StartupWatchUid}" />
                         </StackPanel>
-                        <Button Grid.Column="1" Content="移除" Classes="soft"
-                                Command="{Binding $parent[Window].DataContext.ClearStartupRuleCommand}"
-                                CommandParameter="{Binding}" VerticalAlignment="Top" />
-                      </Grid>
-                    </Border>
-                  </DataTemplate>
-                </ListBox.ItemTemplate>
-              </ListBox>
+                        <StackPanel MinWidth="0">
+                          <TextBlock Text="等待命中超时（秒）" Classes="caption" TextWrapping="Wrap" />
+                          <NumericUpDown Minimum="1" Maximum="300" Increment="1"
+                                         Value="{Binding StartupWatchTimeoutSeconds}" />
+                        </StackPanel>
+                      </StackPanel>
+
+                      <Border Padding="10" CornerRadius="9" Background="{DynamicResource Green50}"
+                              BorderBrush="{DynamicResource Line}" BorderThickness="1">
+                        <StackPanel Spacing="6">
+                          <TextBlock Text="处理外部调试器停止请求" FontWeight="SemiBold" TextWrapping="Wrap" />
+                          <ToggleSwitch IsChecked="{Binding StartupAllowExternalDebuggerHandoff}"
+                                        OnContent="允许接管" OffContent="保持现状"
+                                        HorizontalAlignment="Left"
+                                        AutomationProperties.Name="处理外部调试器的 SIGSTOP 或 ptrace stop 请求"
+                                        AutomationProperties.HelpText="开启后，启动监听命中的线程收到外部调试器的 SIGSTOP 或 ptrace stop 请求时，KernelDBG 将暂停控制权移交给 Linux ptrace。" />
+                          <TextBlock Text="{Binding StartupExternalDebuggerHandoffStatus}"
+                                     Classes="caption" TextWrapping="Wrap"
+                                     AutomationProperties.Name="{Binding StartupExternalDebuggerHandoffStatus}" />
+                          <TextBlock Text="此设置随新规则发送；切换开关不会改变已经创建的监听规则。"
+                                     Classes="caption" TextWrapping="Wrap" />
+                        </StackPanel>
+                      </Border>
+
+                      <Button Content="开始监听" Classes="primary" Command="{Binding AddStartupRuleCommand}" />
+                      <TextBlock Text="{Binding StartupWatchStatus}" Classes="caption" TextWrapping="Wrap"
+                                 AutomationProperties.Name="{Binding StartupWatchStatus}" />
+                    </StackPanel>
+                  </Border>
+
+                  <Border Margin="12,0,12,8" Padding="10" CornerRadius="8"
+                          Background="#FFF8E8" BorderBrush="#E9C76A" BorderThickness="1">
+                    <TextBlock Text="规则为一次性：超时时仍未命中才会自动取消；一旦命中并暂停，超时不再生效，只能通过继续、单步或断开会话释放线程。"
+                               Foreground="#725515" TextWrapping="Wrap" />
+                  </Border>
+
+                  <ItemsControl ItemsSource="{Binding StartupRules}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="model:EarlyAttachRule">
+                        <Border Margin="8,3" Padding="10" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+                          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <StackPanel MinWidth="0" Spacing="2">
+                              <TextBlock Text="{Binding Pattern}" Classes="mono" FontWeight="Bold" TextWrapping="Wrap"
+                                         ToolTip.Tip="{Binding Pattern}" />
+                              <TextBlock Text="{Binding TypeText}" Foreground="{DynamicResource Green700}" TextWrapping="Wrap" />
+                              <TextBlock Text="{Binding UidText}" Classes="caption" TextWrapping="Wrap" />
+                              <TextBlock Text="{Binding TimeoutText}" Classes="caption" TextWrapping="Wrap" />
+                              <TextBlock Text="外部调试器接管：允许" Foreground="{DynamicResource Green700}"
+                                         IsVisible="{Binding AllowExternalDebuggerHandoff}" TextWrapping="Wrap" />
+                              <TextBlock Text="外部调试器接管：关闭" Classes="caption"
+                                         IsVisible="{Binding !AllowExternalDebuggerHandoff}" TextWrapping="Wrap" />
+                              <TextBlock Text="{Binding StateText}" Classes="caption" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button Grid.Column="1" Content="移除" Classes="soft"
+                                    Command="{Binding $parent[Window].DataContext.ClearStartupRuleCommand}"
+                                    CommandParameter="{Binding}" VerticalAlignment="Top" />
+                          </Grid>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+              </ScrollViewer>
             </Grid>
           </Grid>
         </Border>

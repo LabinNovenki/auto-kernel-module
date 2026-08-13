@@ -39,7 +39,8 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			AKDBG_FEATURE_HW_BREAKPOINT |
 			AKDBG_FEATURE_REGISTER_SNAPSHOT |
 			AKDBG_FEATURE_EXECUTION_CONTROL |
-			AKDBG_FEATURE_EARLY_ATTACH;
+			AKDBG_FEATURE_EARLY_ATTACH |
+			AKDBG_FEATURE_EXTERNAL_DEBUGGER_HANDOFF;
 		ret = 0;
 		if (copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
 		return ret;

@@ -393,6 +393,7 @@ struct WatchRecord {
     std::uint32_t type = 0;
     std::uint32_t uid = AKDBG_WATCH_UID_ANY;
     std::uint32_t timeout_ms = 60000;
+    std::uint32_t flags = 0;
     std::string pattern;
     bool matched = false;
     pid_t matched_pid = -1;
@@ -1057,10 +1058,12 @@ private:
         const std::uint32_t type = reader.u32();
         const std::uint32_t uid = reader.u32();
         const std::uint32_t timeout_ms = reader.u32();
+        const std::uint32_t flags = reader.u32();
         const std::string pattern = reader.string();
         reader.done();
         if (type < AKDBG_WATCH_EXEC || type > AKDBG_WATCH_LIBRARY || pattern.empty() ||
             pattern.size() >= AKDBG_WATCH_PATTERN_LEN ||
+            (flags & ~AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER) != 0 ||
             timeout_ms < AKDBG_WATCH_TIMEOUT_MIN_MS ||
             timeout_ms > AKDBG_WATCH_TIMEOUT_MAX_MS) {
             send_error(header, -EINVAL, "invalid early-attach rule");
@@ -1072,6 +1075,7 @@ private:
         request.type = type;
         request.uid = uid;
         request.timeout_ms = timeout_ms;
+        request.flags = flags;
         std::memcpy(request.pattern, pattern.data(), pattern.size());
         if (ioctl(device_fd_, AKDBG_IOC_ADD_WATCH, &request) != 0) {
             send_error(header, -errno, "add early-attach rule");
@@ -1086,6 +1090,7 @@ private:
             record.type = type;
             record.uid = uid;
             record.timeout_ms = timeout_ms;
+            record.flags = flags;
             record.pattern = pattern;
             watches_[record.id] = record;
             watch_handle_to_logical_[record.kernel_handle] = record.id;
@@ -1196,6 +1201,7 @@ private:
         writer.u32(watch.type);
         writer.u32(watch.uid);
         writer.u32(watch.timeout_ms);
+        writer.u32(watch.flags);
         writer.u32(watch.matched ? 1 : 0);
         writer.i32(watch.matched_pid);
         writer.i32(watch.matched_tid);
@@ -1377,7 +1383,8 @@ private:
                     if (event.event_flags & AKDBG_EVENT_EARLY_STOP)
                         retained_handles_[key] = event.handle;
                 }
-                if (event.event_flags & AKDBG_EVENT_AUTO_RESUMED) {
+                if (event.event_flags & (AKDBG_EVENT_AUTO_RESUMED |
+                                         AKDBG_EVENT_EXTERNAL_DEBUGGER_HANDOFF)) {
                     stopped_handles_.erase(key);
                     retained_handles_.erase(key);
                     handle_to_logical_.erase(event.handle);

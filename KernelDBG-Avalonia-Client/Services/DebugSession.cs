@@ -207,13 +207,22 @@ internal sealed class DebugSession : IAsyncDisposable
         uint uid,
         uint timeoutMs,
         string pattern,
+        bool allowExternalDebuggerHandoff = false,
         CancellationToken cancellationToken = default)
     {
         if (timeoutMs is < 1_000 or > 300_000) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
         if (string.IsNullOrWhiteSpace(pattern)) throw new ArgumentException("监听内容不能为空", nameof(pattern));
         var payload = await RequireBridge().RequestAsync(
             WireCommand.AddWatch,
-            new WireWriter().U32((uint)type).U32(uid).U32(timeoutMs).String(pattern.Trim()).Build(),
+            new WireWriter()
+                .U32((uint)type)
+                .U32(uid)
+                .U32(timeoutMs)
+                .U32(allowExternalDebuggerHandoff
+                    ? (uint)EarlyAttachWatchFlags.AllowExternalDebuggerHandoff
+                    : (uint)EarlyAttachWatchFlags.None)
+                .String(pattern.Trim())
+                .Build(),
             cancellationToken: cancellationToken).ConfigureAwait(false);
         var reader = new WireReader(payload);
         var result = ReadWatch(reader);
@@ -277,7 +286,10 @@ internal sealed class DebugSession : IAsyncDisposable
             3 => EarlyAttachWatchType.Library,
             var type => throw new WireProtocolException($"Unknown startup watch type {type}"),
         },
-        reader.U32(), reader.U32(), reader.U32() != 0, reader.I32(), reader.I32(), reader.String());
+        reader.U32(),
+        reader.U32(),
+        (reader.U32() & (uint)EarlyAttachWatchFlags.AllowExternalDebuggerHandoff) != 0,
+        reader.U32() != 0, reader.I32(), reader.I32(), reader.String());
 
     private static BreakpointType ReadBreakpointType(uint type) => type switch
     {

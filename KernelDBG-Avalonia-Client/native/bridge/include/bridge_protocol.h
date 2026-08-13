@@ -7,7 +7,7 @@
 namespace akdbg {
 
 constexpr std::uint32_t kWireMagic = 0x4742444bU;
-constexpr std::uint16_t kWireVersion = 4;
+constexpr std::uint16_t kWireVersion = 5;
 constexpr std::uint32_t kMaxPayload = 8U * 1024U * 1024U;
 constexpr std::size_t kAuthTokenSize = 32;
 constexpr std::uint32_t kResponseFlag = 1U << 0;

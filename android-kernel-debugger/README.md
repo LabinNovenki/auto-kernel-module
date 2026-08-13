@@ -76,6 +76,15 @@ canceled semantically and the stopped thread remains parked until Continue,
 SingleStep, or bridge/file teardown explicitly releases it. Closing the bridge
 always removes rules and releases their stopped threads.
 
+ABI 6 adds an opt-in external-debugger handoff flag to each early-attach rule.
+When enabled, a parked target periodically checks for a live native ptrace
+relationship plus its corresponding stop request: `JOBCTL_TRAP_STOP` for
+`PTRACE_SEIZE`/`PTRACE_INTERRUPT`, or the task-private `SIGSTOP` installed by
+legacy `PTRACE_ATTACH`. On a match, AKDBG retires its private stop token and
+returns through the normal signal/ptrace path, allowing Linux to enter
+`TASK_TRACED`. An unrelated `SIGSTOP` without a ptrace relationship does not
+release the target. With the flag disabled, waiting behavior is unchanged.
+
 The process query returns a PGD physical address because this is a privileged
 kernel-debugging interface. It intentionally does not return kernel virtual
 pointers; production builds should compile this field out or gate it behind a
