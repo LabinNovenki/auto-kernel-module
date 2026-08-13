@@ -1,0 +1,871 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:KernelDBG.Avalonia.Client.ViewModels"
+        xmlns:model="using:KernelDBG.Avalonia.Client.Models"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d" d:DesignWidth="1440" d:DesignHeight="900"
+        x:Class="KernelDBG.Avalonia.Client.Views.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Width="1360" Height="860" MinWidth="900" MinHeight="640"
+        Background="{DynamicResource Canvas}"
+        Title="KernelDBG PC Client · Avalonia">
+
+  <Grid RowDefinitions="Auto,*,Auto">
+    <!-- Compact title bar -->
+    <Border Grid.Row="0" Background="{DynamicResource Green900}" MinHeight="58">
+      <Grid Margin="16,7" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+          <Border Width="36" Height="36" CornerRadius="9" Background="{DynamicResource Green500}">
+            <TextBlock Text="K" Foreground="White" FontSize="{DynamicResource FontXl}" FontWeight="Black"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <StackPanel MaxWidth="410">
+            <TextBlock Text="KernelDBG" Foreground="White" FontWeight="Bold" FontSize="{DynamicResource FontLg}"
+                       TextTrimming="CharacterEllipsis" />
+            <TextBlock Text="ANDROID KERNEL DEBUGGER · AVALONIA" Foreground="#AFC8BC"
+                       FontSize="{DynamicResource FontXs}" TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+        </StackPanel>
+        <Border Grid.Column="2" CornerRadius="16" Background="#244F3C" Padding="10,6">
+          <StackPanel Orientation="Horizontal" Spacing="7">
+            <Ellipse Width="8" Height="8" Fill="{DynamicResource Green500}" IsVisible="{Binding IsConnected}" />
+            <Ellipse Width="8" Height="8" Fill="#83928B" IsVisible="{Binding IsDisconnected}" />
+            <TextBlock Text="{Binding ConnectionStatusText}" Foreground="White" FontSize="{DynamicResource FontSm}"
+                       TextTrimming="CharacterEllipsis" MaxWidth="250" />
+          </StackPanel>
+        </Border>
+      </Grid>
+    </Border>
+
+    <!-- Main interaction layer -->
+    <Grid Grid.Row="1" IsEnabled="{Binding !IsConfirmationVisible}">
+      <!-- Debugger workbench -->
+      <Grid x:Name="DebuggerWorkbench">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="54" MinWidth="54" MaxWidth="54" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <!-- VS Code-style activity bar -->
+        <Border Grid.Column="0" Background="#173E2F" BorderBrush="#315544" BorderThickness="0,0,1,0">
+          <Grid RowDefinitions="Auto,Auto,Auto,*,Auto">
+            <Button Grid.Row="0" Width="46" MinHeight="48" Margin="4,7,4,2" Padding="2"
+                    Classes="activityButton" Classes.active="{Binding IsDeviceActivityActive}" FontSize="22"
+                    Content="▣" ToolTip.Tip="设备" Command="{Binding ShowDeviceSidebarCommand}" />
+            <Button Grid.Row="1" Width="46" MinHeight="48" Margin="4,2" Padding="2"
+                    Classes="activityButton" Classes.active="{Binding IsProcessActivityActive}" FontSize="22"
+                    Content="☷" ToolTip.Tip="进程" Command="{Binding ShowProcessSidebarCommand}" />
+            <Button Grid.Row="2" Width="46" MinHeight="48" Margin="4,2" Padding="2"
+                    Classes="activityButton" Classes.active="{Binding IsLaunchActivityActive}" FontSize="21"
+                    Content="▷" ToolTip.Tip="启动监听" Command="{Binding ShowLaunchSidebarCommand}" />
+            <StackPanel Grid.Row="4" Margin="4,0,4,7" Spacing="4">
+              <Button Width="46" MinHeight="44" Padding="2" Classes="activityButton"
+                      FontSize="20" Content="◫" ToolTip.Tip="显示或隐藏侧栏" Command="{Binding ToggleSidebarCommand}" />
+              <Button Width="46" MinHeight="44" Padding="2" Classes="activityButton" Classes.active="{Binding IsSettingsActivityActive}"
+                      FontSize="20" Content="⚙" ToolTip.Tip="设置" Command="{Binding ShowSettingsCommand}" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <Grid x:Name="WorkbenchDock" Grid.Column="1">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="420" MinWidth="300" MaxWidth="720" />
+            <ColumnDefinition Width="7" />
+            <ColumnDefinition Width="*" MinWidth="360" />
+          </Grid.ColumnDefinitions>
+
+        <!-- Resizable context sidebar -->
+        <Border x:Name="ContextSidebar" Grid.Column="0" MinWidth="300" MaxWidth="720"
+                IsVisible="{Binding IsSidebarVisible}" Background="#F8FBF9"
+                BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
+          <Grid>
+            <!-- Device explorer -->
+            <Grid IsVisible="{Binding IsDeviceSidebar}" RowDefinitions="Auto,*,Auto" Margin="14" RowSpacing="12">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel>
+                  <TextBlock Text="设备" Classes="heading" />
+                  <TextBlock Text="{Binding DeviceCountText}" Classes="caption" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="↻" Classes="soft" ToolTip.Tip="刷新设备"
+                        Command="{Binding RefreshDevicesCommand}" />
+              </Grid>
+              <ListBox Grid.Row="1" ItemsSource="{Binding Devices}" Background="Transparent" BorderThickness="0"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="model:AdbDevice">
+                    <Button Margin="0,3" Padding="11" HorizontalContentAlignment="Stretch" Background="White"
+                            BorderBrush="{DynamicResource Line}" BorderThickness="1"
+                            Command="{Binding $parent[Window].DataContext.SelectDeviceCommand}" CommandParameter="{Binding}">
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <StackPanel>
+                          <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                     ToolTip.Tip="{Binding DisplayName}" />
+                          <TextBlock Text="{Binding StateText}" Classes="caption" />
+                        </StackPanel>
+                        <Ellipse Grid.Column="1" Width="9" Height="9" Fill="{DynamicResource Green500}" VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <StackPanel Grid.Row="2" Spacing="9">
+                <Border Classes="card" IsVisible="{Binding IsDisconnected}">
+                  <StackPanel Spacing="7">
+                    <TextBlock Text="目标设备" FontWeight="Bold" />
+                    <TextBlock Text="{Binding SelectedDevice.DisplayName}" Classes="caption" TextWrapping="Wrap" />
+                    <Button Classes="primary" Content="连接并打开进程侧栏" Command="{Binding ConnectCommand}" />
+                  </StackPanel>
+                </Border>
+                <Border Classes="card" IsVisible="{Binding IsConnected}">
+                  <StackPanel Spacing="7">
+                    <TextBlock Text="{Binding Connection.Device.Model}" FontWeight="Bold" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding Connection.Device.Serial}" Classes="caption mono" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="Root bridge READY" Foreground="{DynamicResource Green700}" FontWeight="Bold" />
+                    <TextBlock Text="{Binding Connection.LocalPort, StringFormat=ADB forward :{0}}" Classes="caption mono" />
+                    <Button Content="断开并清理会话" Command="{Binding DisconnectCommand}" Background="#FCEEEB" Foreground="#963B30" />
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+            </Grid>
+
+            <!-- Process explorer -->
+            <Grid IsVisible="{Binding IsProcessSidebar}" RowDefinitions="Auto,Auto,Auto,*" IsEnabled="{Binding IsConnected}">
+              <Grid Margin="14,14,14,8" ColumnDefinitions="*,Auto">
+                <StackPanel>
+                  <TextBlock Text="进程" Classes="heading" />
+                  <TextBlock Text="{Binding ProcessCountText}" Classes="caption" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="↻" Classes="soft" ToolTip.Tip="刷新进程"
+                        Command="{Binding RefreshProcessesCommand}" />
+              </Grid>
+              <WrapPanel Grid.Row="1" Margin="14,0,14,8" ItemSpacing="6" LineSpacing="6">
+                <Button Content="应用进程" Command="{Binding ShowAppProcessesCommand}" Classes="soft" />
+                <Button Content="全部进程" Command="{Binding ShowAllProcessesCommand}" Classes="soft" />
+              </WrapPanel>
+              <TextBox Grid.Row="2" Margin="14,0,14,8" PlaceholderText="搜索名称、命令行、PID 或 UID"
+                       Text="{Binding ProcessSearch, UpdateSourceTrigger=PropertyChanged}" />
+              <ListBox Grid.Row="3" ItemsSource="{Binding FilteredProcesses}" Background="Transparent" BorderThickness="0"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="model:ProcessSummary">
+                    <Button Margin="6,3" Padding="9" HorizontalContentAlignment="Stretch" Background="Transparent"
+                            Command="{Binding $parent[Window].DataContext.OpenProcessCommand}" CommandParameter="{Binding}">
+                      <Grid ColumnDefinitions="34,*,Auto" ColumnSpacing="8">
+                        <Border Width="34" Height="34" CornerRadius="9" Background="{DynamicResource Green100}">
+                          <TextBlock Text="{Binding Avatar}" Foreground="{DynamicResource Green800}" FontWeight="Bold"
+                                     HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <StackPanel Grid.Column="1" MinWidth="0">
+                          <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                     ToolTip.Tip="{Binding DisplayName}" />
+                          <TextBlock Text="{Binding Detail}" Classes="caption" TextTrimming="CharacterEllipsis"
+                                     ToolTip.Tip="{Binding Detail}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" HorizontalAlignment="Right">
+                          <TextBlock Text="{Binding Pid}" Classes="mono" FontWeight="Bold" HorizontalAlignment="Right" />
+                          <TextBlock Text="{Binding RssText}" Classes="caption" HorizontalAlignment="Right" />
+                        </StackPanel>
+                      </Grid>
+                    </Button>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </Grid>
+
+            <!-- Early-attach startup watches -->
+            <Grid IsVisible="{Binding IsLaunchSidebar}" RowDefinitions="Auto,Auto,Auto,*" IsEnabled="{Binding IsConnected}">
+              <Grid Margin="14,14,14,8" ColumnDefinitions="*,Auto">
+                <StackPanel>
+                  <TextBlock Text="启动" Classes="heading" />
+                  <TextBlock Text="在程序启动或动态库加载时暂停" Classes="caption" TextWrapping="Wrap" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="↻" Classes="soft" ToolTip.Tip="刷新监听规则"
+                        Command="{Binding RefreshStartupRulesCommand}" />
+              </Grid>
+
+              <Border Grid.Row="1" Margin="12,2,12,10" Classes="card">
+                <StackPanel Spacing="8">
+                  <TextBlock Text="监听规则" FontWeight="Bold" />
+                  <ComboBox ItemsSource="{Binding StartupWatchTypes}" SelectedItem="{Binding SelectedStartupWatchType}" />
+                  <TextBlock Text="{Binding SelectedStartupWatchType.Hint}" Classes="caption" TextWrapping="Wrap" />
+                  <TextBox Text="{Binding StartupWatchPattern, UpdateSourceTrigger=PropertyChanged}"
+                           PlaceholderText="例如 app_process64、com.demo.app、libfoo.so" />
+                  <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                    <StackPanel>
+                      <TextBlock Text="UID（* 表示任意）" Classes="caption" />
+                      <TextBox Text="{Binding StartupWatchUid}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1">
+                      <TextBlock Text="等待命中超时（秒）" Classes="caption" />
+                      <NumericUpDown Minimum="1" Maximum="300" Increment="1"
+                                     Value="{Binding StartupWatchTimeoutSeconds}" />
+                    </StackPanel>
+                  </Grid>
+                  <Button Content="开始监听" Classes="primary" Command="{Binding AddStartupRuleCommand}" />
+                  <TextBlock Text="{Binding StartupWatchStatus}" Classes="caption" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Row="2" Margin="12,0,12,8" Padding="10" CornerRadius="8"
+                      Background="#FFF8E8" BorderBrush="#E9C76A" BorderThickness="1">
+                <TextBlock Text="规则为一次性：超时时仍未命中才会自动取消；一旦命中并暂停，超时不再生效，只能通过继续、单步或断开会话释放线程。"
+                           Foreground="#725515" TextWrapping="Wrap" />
+              </Border>
+
+              <ListBox Grid.Row="3" ItemsSource="{Binding StartupRules}" Background="Transparent" BorderThickness="0"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="model:EarlyAttachRule">
+                    <Border Margin="8,3" Padding="10" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <StackPanel MinWidth="0" Spacing="2">
+                          <TextBlock Text="{Binding Pattern}" Classes="mono" FontWeight="Bold" TextTrimming="CharacterEllipsis"
+                                     ToolTip.Tip="{Binding Pattern}" />
+                          <TextBlock Text="{Binding TypeText}" Foreground="{DynamicResource Green700}" />
+                          <TextBlock Text="{Binding UidText}" Classes="caption" />
+                          <TextBlock Text="{Binding TimeoutText}" Classes="caption" />
+                          <TextBlock Text="{Binding StateText}" Classes="caption" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="移除" Classes="soft"
+                                Command="{Binding $parent[Window].DataContext.ClearStartupRuleCommand}"
+                                CommandParameter="{Binding}" VerticalAlignment="Top" />
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </Grid>
+          </Grid>
+        </Border>
+
+        <GridSplitter Grid.Column="1" Width="7" IsVisible="{Binding IsSidebarVisible}" Background="{DynamicResource Line}"
+                      ResizeDirection="Columns" ResizeBehavior="PreviousAndNext" ShowsPreview="False"
+                      DragIncrement="1" KeyboardIncrement="16" Focusable="True" />
+
+        <!-- Editor workspace -->
+        <Grid Grid.Column="2" MinWidth="0">
+        <Grid IsVisible="{Binding IsDebuggerPage}" MinWidth="0">
+          <Border IsVisible="{Binding IsDisconnected}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                  MaxWidth="680" Margin="32" Padding="6">
+            <StackPanel Spacing="14">
+              <TextBlock Text="连接一台 Android 设备" Classes="heading" TextAlignment="Center" TextWrapping="Wrap" />
+              <TextBlock Text="从左侧活动栏打开设备面板。连接后可选择进程，并在标签工作区中查看元数据、完整 maps、内存和反编译。"
+                         Classes="caption" TextAlignment="Center" TextWrapping="Wrap" />
+            </StackPanel>
+          </Border>
+          <Border IsVisible="{Binding HasNoProcess}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                  MaxWidth="680" Margin="32" Padding="6">
+            <StackPanel Spacing="14">
+              <TextBlock Text="选择一个进程开始调试" Classes="heading" TextAlignment="Center" TextWrapping="Wrap" />
+              <TextBlock Text="进程切换前会确认；当前工作区结果不会自动保存。" Classes="caption" TextAlignment="Center" TextWrapping="Wrap" />
+              <Button Content="打开进程侧栏" Classes="soft" Command="{Binding ShowProcessSidebarCommand}" HorizontalAlignment="Center" />
+            </StackPanel>
+          </Border>
+
+          <Grid IsVisible="{Binding HasProcess}" RowDefinitions="Auto,Auto,*" MinWidth="0">
+            <Border Background="White" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="16,10">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel MinWidth="0">
+                  <TextBlock Text="OPEN PROCESS" Foreground="{DynamicResource Green700}" FontSize="{DynamicResource FontXs}" FontWeight="Bold" />
+                  <TextBlock Text="{Binding Metadata.DisplayName}" FontSize="{DynamicResource FontLg}" FontWeight="Bold"
+                             TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Metadata.DisplayName}" />
+                  <TextBlock Text="{Binding CommandLineText}" Classes="caption" TextTrimming="CharacterEllipsis"
+                             ToolTip.Tip="{Binding CommandLineText}" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" HorizontalAlignment="Right">
+                  <TextBlock Text="PID" Classes="caption" HorizontalAlignment="Right" />
+                  <TextBlock Text="{Binding Metadata.Pid}" Classes="mono" FontWeight="Bold" FontSize="{DynamicResource FontLg}" />
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <!-- Closable editor tabs; horizontal scroll prevents large-font overlap. -->
+            <Border Grid.Row="1" Background="#F8FBF9" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+              <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                <StackPanel Orientation="Horizontal" Margin="5,4" Spacing="3">
+                  <Grid IsVisible="{Binding IsMetadataTabOpen}" ColumnDefinitions="Auto,Auto">
+                    <Button Content="进程元数据" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="metadata"
+                            Classes="editorTab" Classes.active="{Binding IsMetadataTab}" />
+                    <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="metadata" Classes="tabClose" />
+                  </Grid>
+                  <Grid IsVisible="{Binding IsMapsTabOpen}" ColumnDefinitions="Auto,Auto">
+                    <Button Content="地址空间 / maps" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="maps"
+                            Classes="editorTab" Classes.active="{Binding IsMapsTab}" />
+                    <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="maps" Classes="tabClose" />
+                  </Grid>
+                  <Grid IsVisible="{Binding IsMemoryTabOpen}" ColumnDefinitions="Auto,Auto">
+                    <Button Content="内存内容" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="memory"
+                            Classes="editorTab" Classes.active="{Binding IsMemoryTab}" />
+                    <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="memory" Classes="tabClose" />
+                  </Grid>
+                  <Grid IsVisible="{Binding IsMemorySearchTabOpen}" ColumnDefinitions="Auto,Auto">
+                    <Button Content="内存搜索" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="search"
+                            Classes="editorTab" Classes.active="{Binding IsMemorySearchTab}" />
+                    <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="search" Classes="tabClose" />
+                  </Grid>
+                  <Grid IsVisible="{Binding IsBreakpointsTabOpen}" ColumnDefinitions="Auto,Auto">
+                    <Button Content="反编译" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="breakpoints"
+                            Classes="editorTab" Classes.active="{Binding IsBreakpointsTab}" />
+                    <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="breakpoints" Classes="tabClose" />
+                  </Grid>
+                  <Button Content="＋" Classes="soft" ToolTip.Tip="恢复全部工作区标签" Command="{Binding ReopenAllWorkspaceTabsCommand}" />
+                </StackPanel>
+              </ScrollViewer>
+            </Border>
+
+            <!-- Metadata editor -->
+            <ScrollViewer Grid.Row="2" IsVisible="{Binding IsMetadataTab}" HorizontalScrollBarVisibility="Disabled">
+              <StackPanel Margin="16" Spacing="12">
+                <WrapPanel ItemSpacing="9" LineSpacing="9">
+                  <Border Classes="metricCard"><StackPanel><TextBlock Text="内存区域" Classes="caption"/><TextBlock Text="{Binding RegionCountText}" FontSize="{DynamicResource FontXl}" FontWeight="Bold"/></StackPanel></Border>
+                  <Border Classes="metricCard"><StackPanel><TextBlock Text="线程" Classes="caption"/><TextBlock Text="{Binding ThreadCountText}" FontSize="{DynamicResource FontXl}" FontWeight="Bold"/></StackPanel></Border>
+                  <Border Classes="metricCard"><StackPanel><TextBlock Text="RSS" Classes="caption"/><TextBlock Text="{Binding RssText}" FontSize="{DynamicResource FontXl}" FontWeight="Bold"/></StackPanel></Border>
+                </WrapPanel>
+                <Border Classes="card">
+                  <StackPanel Spacing="10">
+                    <TextBlock Text="内核进程布局" FontWeight="Bold" FontSize="{DynamicResource FontLg}" />
+                    <Border Background="{DynamicResource Green50}" CornerRadius="9" Padding="10,8">
+                      <TextBlock Classes="caption" TextWrapping="Wrap"
+                                 Text="Zygote 派生 App 会继承 app_process64 的主 ELF、program break 和初始栈虚拟地址。APK、.so、ART/JIT 与线程栈请在地址空间标签中查看。" />
+                    </Border>
+                    <ItemsControl ItemsSource="{Binding MetadataRows}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:MetadataItem">
+                          <Grid Margin="0,5" RowDefinitions="Auto,Auto">
+                            <TextBlock Text="{Binding Label}" Classes="caption" />
+                            <SelectableTextBlock Grid.Row="1" Text="{Binding Value}" Classes="mono" TextWrapping="Wrap" />
+                          </Grid>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </StackPanel>
+                </Border>
+                <Border Classes="card">
+                  <StackPanel Spacing="8">
+                    <TextBlock Text="Executable" Classes="caption"/><SelectableTextBlock Text="{Binding ExecutableText}" Classes="mono" TextWrapping="Wrap" />
+                    <TextBlock Text="SELinux" Classes="caption"/><SelectableTextBlock Text="{Binding SecurityContextText}" Classes="mono" TextWrapping="Wrap" />
+                    <TextBlock Text="Command line" Classes="caption"/><SelectableTextBlock Text="{Binding CommandLineText}" Classes="mono" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- Complete /proc/<pid>/maps editor -->
+            <Grid Grid.Row="2" IsVisible="{Binding IsMapsTab}" RowDefinitions="Auto,Auto,*" MinWidth="0">
+              <Grid Margin="14,12,14,8" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                <TextBox PlaceholderText="搜索地址、权限、offset、device、inode 或路径"
+                         Text="{Binding RegionSearch, UpdateSourceTrigger=PropertyChanged}" />
+                <TextBlock Grid.Column="1" Text="{Binding FilteredRegionCountText}" Classes="caption" VerticalAlignment="Center" />
+              </Grid>
+              <Grid Grid.Row="1" Margin="18,0,18,5" ColumnDefinitions="420,88,105,82,90,130,*" MinWidth="1180">
+                <TextBlock Text="ADDRESS RANGE" Classes="caption mono" />
+                <TextBlock Grid.Column="1" Text="PERM" Classes="caption mono" />
+                <TextBlock Grid.Column="2" Text="OFFSET" Classes="caption mono" />
+                <TextBlock Grid.Column="3" Text="DEV" Classes="caption mono" />
+                <TextBlock Grid.Column="4" Text="INODE" Classes="caption mono" />
+                <TextBlock Grid.Column="5" Text="TYPE" Classes="caption mono" />
+                <TextBlock Grid.Column="6" Text="SPACE / PATH" Classes="caption mono" />
+              </Grid>
+              <ListBox Grid.Row="2" ItemsSource="{Binding FilteredRegions}" Background="Transparent" BorderThickness="0"
+                       ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="model:MemoryRegion">
+                    <Button Margin="6,1" Padding="8,4" HorizontalContentAlignment="Left" Background="Transparent"
+                            Command="{Binding $parent[Window].DataContext.InspectRegionCommand}" CommandParameter="{Binding}"
+                            ToolTip.Tip="{Binding MapsLine}">
+                      <Grid ColumnDefinitions="420,88,105,82,90,130,*" MinWidth="1180">
+                        <Grid ColumnDefinitions="190,24,190">
+                          <TextBlock Text="{Binding StartText}" Classes="mono mapAddress" TextWrapping="NoWrap" />
+                          <TextBlock Grid.Column="1" Text="–" Classes="mono mapRangeDash" HorizontalAlignment="Center" />
+                          <TextBlock Grid.Column="2" Text="{Binding EndText}" Classes="mono mapAddress" TextWrapping="NoWrap" />
+                        </Grid>
+                        <TextBlock Grid.Column="1" Text="{Binding Permissions}" Classes="mono mapPermissionText"
+                                   Classes.executable="{Binding ExecutableCodeRegion}"
+                                   Classes.writable="{Binding WritableDataRegion}"
+                                   Classes.readonly="{Binding ReadonlyRegion}"
+                                   Classes.noaccess="{Binding NoAccessRegion}"
+                                   TextWrapping="NoWrap" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="{Binding OffsetText}" Classes="mono mapOffset"
+                                   TextWrapping="NoWrap" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="3" Text="{Binding Device}" Classes="mono mapMeta"
+                                   TextWrapping="NoWrap" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Grid.Column="4" Text="{Binding Inode}" Classes="mono mapMeta"
+                                   TextWrapping="NoWrap" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Grid.Column="5" Text="{Binding RegionKind}" Classes="mapKindText"
+                                   Classes.anonymous="{Binding AnonymousRegion}"
+                                   Classes.system="{Binding SystemRegion}"
+                                   Classes.app="{Binding AppRegion}"
+                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="6" Text="{Binding DisplayPath}" Classes="mono mapPath"
+                                   Classes.anonymous="{Binding AnonymousRegion}"
+                                   Classes.system="{Binding SystemRegion}"
+                                   Classes.app="{Binding AppRegion}"
+                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </Grid>
+
+            <!-- Memory editor: address controls, maps hint, and virtualized grouped memory values. -->
+            <Grid Grid.Row="2" IsVisible="{Binding IsMemoryTab}" RowDefinitions="Auto,Auto,*" Margin="14" RowSpacing="10" MinWidth="0">
+              <WrapPanel ItemSpacing="8" LineSpacing="8">
+                <StackPanel Width="310" MaxWidth="520">
+                  <TextBlock Text="地址" Classes="caption" />
+                  <TextBox Text="{Binding MemoryAddress}" FontFamily="Cascadia Code,Consolas" />
+                </StackPanel>
+                <StackPanel Width="170">
+                  <TextBlock Text="偏移" Classes="caption" />
+                  <TextBox Text="{Binding MemoryOffset}" FontFamily="Cascadia Code,Consolas" />
+                </StackPanel>
+                <StackPanel Width="150">
+                  <TextBlock Text="读取长度" Classes="caption" />
+                  <ComboBox ItemsSource="{Binding MemoryLengths}" SelectedItem="{Binding MemoryLength}" />
+                </StackPanel>
+                <StackPanel Width="210">
+                  <TextBlock Text="读取方式" Classes="caption" />
+                  <ComboBox ItemsSource="{Binding MemoryReadMethods}" SelectedItem="{Binding SelectedMemoryReadMethod}" />
+                </StackPanel>
+                <StackPanel Width="160">
+                  <TextBlock Text="显示单位" Classes="caption" />
+                  <ComboBox ItemsSource="{Binding MemoryDisplayUnits}" SelectedItem="{Binding SelectedMemoryDisplayUnit}" />
+                </StackPanel>
+                <CheckBox Content="智能识别地址" IsChecked="{Binding SmartRecognizePointers}"
+                          VerticalAlignment="Bottom" Margin="0,0,0,7"
+                          ToolTip.Tip="8 字节显示时，将落入当前 maps 区间的值识别为疑似地址并高亮" />
+                <Button Classes="primary" Content="读取" Command="{Binding ReadMemoryCommand}" VerticalAlignment="Bottom" />
+                <StackPanel VerticalAlignment="Center" Margin="8,0">
+                  <TextBlock Text="实际地址 / 已读取" Classes="caption" />
+                  <TextBlock Text="{Binding EffectiveMemoryAddressText}" Classes="mono" FontWeight="Bold" />
+                  <TextBlock Text="{Binding BytesReadText}" Classes="caption" />
+                </StackPanel>
+              </WrapPanel>
+              <Border Grid.Row="1" Background="{DynamicResource Green50}" BorderBrush="{DynamicResource Line}"
+                      BorderThickness="1" CornerRadius="11" Padding="10,8">
+                <TextBlock Text="{Binding MemoryAddressSpaceText}" TextWrapping="Wrap" />
+              </Border>
+              <Border Grid.Row="2" Classes="card" Padding="9">
+                <Grid RowDefinitions="Auto,*" RowSpacing="4">
+                  <Grid ColumnDefinitions="Auto,8,Auto,8,Auto" Margin="7,0">
+                    <TextBlock Width="{Binding MemoryAddressColumnWidth}" Text="ADDRESS" Classes="caption mono" />
+                    <Border x:Name="MemoryAddressValueSplitter" Grid.Column="1" Width="8" Background="Transparent"
+                            Cursor="SizeWestEast"
+                            PointerPressed="MemoryAddressValueSplitter_OnPointerPressed"
+                            PointerMoved="MemoryColumnSplitter_OnPointerMoved"
+                            PointerReleased="MemoryColumnSplitter_OnPointerReleased">
+                      <Border Width="1" Background="{DynamicResource Line}" HorizontalAlignment="Center" />
+                    </Border>
+                    <TextBlock Grid.Column="2" Width="{Binding MemoryValueColumnWidth}" Text="VALUE GROUPS" Classes="caption mono" Margin="12,0,0,0" />
+                    <Border x:Name="MemoryValueAsciiSplitter" Grid.Column="3" Width="8" Background="Transparent"
+                            Cursor="SizeWestEast"
+                            PointerPressed="MemoryValueAsciiSplitter_OnPointerPressed"
+                            PointerMoved="MemoryColumnSplitter_OnPointerMoved"
+                            PointerReleased="MemoryColumnSplitter_OnPointerReleased">
+                      <Border Width="1" Background="{DynamicResource Line}" HorizontalAlignment="Center" />
+                    </Border>
+                    <TextBlock Grid.Column="4" Width="{Binding MemoryAsciiColumnWidth}" Text="ASCII" Classes="caption mono" Margin="12,0,0,0" />
+                  </Grid>
+                  <ListBox Grid.Row="1" ItemsSource="{Binding HexRows}" Background="Transparent" BorderThickness="0"
+                           ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                    <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                    <ListBox.ItemTemplate>
+                      <DataTemplate x:DataType="model:HexRow">
+                        <StackPanel Orientation="Horizontal" Margin="7,1">
+                          <StackPanel.ContextMenu>
+                            <ContextMenu>
+                              <MenuItem Header="复制地址" Click="CopyHexAddress_OnClick" />
+                              <MenuItem Header="复制 HEX" Click="CopyHexBytes_OnClick" />
+                              <MenuItem Header="复制 ASCII" Click="CopyHexAscii_OnClick" />
+                              <Separator />
+                              <MenuItem Header="从该地址反编译" Click="DisassembleHexRow_OnClick" />
+                            </ContextMenu>
+                          </StackPanel.ContextMenu>
+                          <TextBlock Width="{Binding $parent[Window].DataContext.MemoryAddressColumnWidth}"
+                                     Text="{Binding Address}" Classes="mono" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                          <Border Width="8" />
+                          <ItemsControl Width="{Binding $parent[Window].DataContext.MemoryValueColumnWidth}"
+                                        ItemsSource="{Binding Cells}" ClipToBounds="True" Margin="12,0,0,0">
+                            <ItemsControl.ItemsPanel>
+                              <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" />
+                              </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate x:DataType="model:MemoryCell">
+                                <Border Margin="0,0,10,0" Padding="2,0" CornerRadius="4"
+                                        Classes.pointerCell="{Binding IsPointerCandidate}"
+                                        ToolTip.Tip="{Binding ToolTipText}">
+                                  <TextBlock Text="{Binding DisplayText}" Classes="mono"
+                                             Classes.pointer="{Binding IsPointerCandidate}" TextWrapping="NoWrap">
+                                    <TextBlock.ContextMenu>
+                                      <ContextMenu>
+                                        <MenuItem Header="复制单元地址" Click="CopyMemoryCellAddress_OnClick" />
+                                        <MenuItem Header="复制单元内容" Click="CopyMemoryCellValue_OnClick" />
+                                        <MenuItem Header="复制原始字节" Click="CopyMemoryCellBytes_OnClick" />
+                                        <Separator />
+                                        <MenuItem Header="跳转到指针指向地址" IsEnabled="{Binding IsPointerCandidate}" Click="JumpMemoryCellPointer_OnClick" />
+                                        <MenuItem Header="从单元地址反编译" Click="DisassembleMemoryCell_OnClick" />
+                                      </ContextMenu>
+                                    </TextBlock.ContextMenu>
+                                  </TextBlock>
+                                </Border>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                          <Border Width="8" />
+                          <TextBlock Width="{Binding $parent[Window].DataContext.MemoryAsciiColumnWidth}"
+                                     Text="{Binding Ascii}" Classes="mono" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                     Margin="12,0,0,0" ClipToBounds="True" />
+                        </StackPanel>
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+                </Grid>
+              </Border>
+            </Grid>
+
+            <!-- Cheat Engine-style memory scanner. -->
+            <Grid Grid.Row="2" IsVisible="{Binding IsMemorySearchTab}" ColumnDefinitions="*,390" Margin="12" ColumnSpacing="10" MinWidth="0">
+              <Border Classes="card" Padding="0">
+                <Grid RowDefinitions="Auto,Auto,Auto,*">
+                  <Grid Margin="10,8,10,4" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                    <TextBlock Text="{Binding MemorySearchFoundText}" FontWeight="Bold" />
+                    <TextBlock Grid.Column="1" Text="{Binding MemorySearchStatus}" Classes="caption" TextTrimming="CharacterEllipsis" />
+                  </Grid>
+                  <Grid Grid.Row="1" Margin="10,0,10,6" RowDefinitions="Auto,Auto" RowSpacing="4">
+                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding MemorySearchProgressValue}"
+                                 Height="10" IsIndeterminate="False" />
+                    <TextBlock Grid.Row="1" Text="{Binding MemorySearchProgressText}" Classes="caption"
+                               HorizontalAlignment="Right" />
+                  </Grid>
+                  <Grid Grid.Row="2" ColumnDefinitions="180,180,160,*" Margin="10,0,10,4">
+                    <TextBlock Text="Address" Classes="caption mono" />
+                    <TextBlock Grid.Column="1" Text="Value" Classes="caption mono" />
+                    <TextBlock Grid.Column="2" Text="Previous" Classes="caption mono" />
+                    <TextBlock Grid.Column="3" Text="Region" Classes="caption mono" />
+                  </Grid>
+                  <ListBox Grid.Row="3" ItemsSource="{Binding MemorySearchResults}" Background="Transparent" BorderThickness="0"
+                           ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                    <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                    <ListBox.ItemTemplate>
+                      <DataTemplate x:DataType="model:MemorySearchResult">
+                        <Button Margin="4,1" Padding="6,4" Background="Transparent" HorizontalContentAlignment="Stretch"
+                                Command="{Binding $parent[Window].DataContext.InspectMemorySearchResultCommand}" CommandParameter="{Binding}">
+                          <Grid ColumnDefinitions="180,180,160,*">
+                            <TextBlock Text="{Binding AddressText}" Classes="mono" TextWrapping="NoWrap" />
+                            <TextBlock Grid.Column="1" Text="{Binding ValueText}" Classes="mono" TextWrapping="NoWrap" />
+                            <TextBlock Grid.Column="2" Text="{Binding PreviousText}" Classes="mono" TextWrapping="NoWrap" />
+                            <TextBlock Grid.Column="3" Text="{Binding RegionText}" TextTrimming="CharacterEllipsis" />
+                          </Grid>
+                        </Button>
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+                </Grid>
+              </Border>
+
+              <Border Grid.Column="1" Classes="card" Padding="12">
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+                  <StackPanel Spacing="10">
+                    <WrapPanel ItemSpacing="8" LineSpacing="8">
+                      <Button Content="First Scan" Classes="primary" Command="{Binding FirstMemoryScanCommand}" />
+                      <Button Content="Next Scan" Classes="soft" Command="{Binding NextMemoryScanCommand}" />
+                      <Button Content="Stop" Background="#FCEEEB" Foreground="#963B30" Command="{Binding StopMemoryScanCommand}" />
+                      <Button Content="Undo Scan" Command="{Binding ResetMemorySearchCommand}" />
+                    </WrapPanel>
+
+                    <TextBlock Text="Value:" FontWeight="Bold" />
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                      <TextBox Text="{Binding MemorySearchValue, UpdateSourceTrigger=PropertyChanged}" />
+                      <CheckBox Grid.Column="1" Content="Hex" IsChecked="{Binding MemorySearchHex}" VerticalAlignment="Center" />
+                    </Grid>
+
+                    <Grid ColumnDefinitions="110,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
+                      <TextBlock Text="Scan Type" Classes="caption" VerticalAlignment="Center" />
+                      <ComboBox Grid.Column="1" SelectedIndex="0" IsEnabled="False">
+                        <ComboBoxItem Content="Exact Value" />
+                      </ComboBox>
+                      <TextBlock Grid.Row="1" Text="Value Type" Classes="caption" VerticalAlignment="Center" />
+                      <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding MemorySearchValueTypes}"
+                                SelectedItem="{Binding SelectedMemorySearchValueType}" />
+                      <TextBlock Grid.Row="2" Text="Read Method" Classes="caption" VerticalAlignment="Center" />
+                      <ComboBox Grid.Row="2" Grid.Column="1" ItemsSource="{Binding MemoryReadMethods}"
+                                SelectedItem="{Binding SelectedMemorySearchReadMethod}" />
+                    </Grid>
+
+                    <Border Background="{DynamicResource Green50}" CornerRadius="10" Padding="10">
+                      <StackPanel Spacing="8">
+                        <TextBlock Text="Memory Scan Options" FontWeight="Bold" />
+                        <Grid ColumnDefinitions="70,*" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnSpacing="8">
+                          <TextBlock Text="Start" Classes="caption" VerticalAlignment="Center" />
+                          <TextBox Grid.Column="1" Text="{Binding MemorySearchStartAddress}" FontFamily="Cascadia Code,Consolas" />
+                          <TextBlock Grid.Row="1" Text="Stop" Classes="caption" VerticalAlignment="Center" />
+                          <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding MemorySearchStopAddress}" FontFamily="Cascadia Code,Consolas" />
+                        </Grid>
+                        <WrapPanel ItemSpacing="12" LineSpacing="6">
+                          <CheckBox Content="Writable" IsChecked="{Binding MemorySearchWritableOnly}" />
+                          <CheckBox Content="Executable" IsChecked="{Binding MemorySearchExecutableOnly}" />
+                          <CheckBox Content="process_vm_read 激进扫描" IsChecked="{Binding MemorySearchTryAllMappings}" />
+                        </WrapPanel>
+                        <Grid ColumnDefinitions="Auto,80,Auto,90" ColumnSpacing="8">
+                          <CheckBox Content="Fast Scan" IsChecked="{Binding MemorySearchFastScan}" VerticalAlignment="Center" />
+                          <TextBox Grid.Column="1" Text="{Binding MemorySearchAlignment}" FontFamily="Cascadia Code,Consolas" />
+                          <TextBlock Grid.Column="2" Text="Max" Classes="caption" VerticalAlignment="Center" />
+                          <TextBox Grid.Column="3" Text="{Binding MemorySearchMaxResults}" FontFamily="Cascadia Code,Consolas" />
+                        </Grid>
+                      </StackPanel>
+                    </Border>
+
+                    <Border Background="#FFF9E9" BorderBrush="#EDD89A" BorderThickness="1" CornerRadius="10" Padding="10">
+                      <TextBlock Text="kernel 模式只扫描 maps 标记可读的区域，避免非法内核读；process_vm_read 模式可以激进尝试所有映射，读取失败的块会跳过。"
+                                 TextWrapping="Wrap" Foreground="#6E5B1F" />
+                    </Border>
+                  </StackPanel>
+                </ScrollViewer>
+              </Border>
+            </Grid>
+
+            <!-- Disassembly editor -->
+            <Grid Grid.Row="2" IsVisible="{Binding IsBreakpointsTab}" RowDefinitions="Auto,Auto,*" Margin="14" RowSpacing="10" MinWidth="0">
+              <Border Classes="card">
+                <StackPanel Spacing="8">
+                  <WrapPanel ItemSpacing="8" LineSpacing="8">
+                    <StackPanel Width="310" MaxWidth="520">
+                      <TextBlock Text="地址" Classes="caption" />
+                      <TextBox Text="{Binding DisassemblyAddress}" FontFamily="Cascadia Code,Consolas" />
+                    </StackPanel>
+                    <StackPanel Width="170">
+                      <TextBlock Text="偏移" Classes="caption" />
+                      <TextBox Text="{Binding DisassemblyOffset}" FontFamily="Cascadia Code,Consolas" />
+                    </StackPanel>
+                    <StackPanel Width="150">
+                      <TextBlock Text="读取长度" Classes="caption" />
+                      <ComboBox ItemsSource="{Binding DisassemblyLengths}" SelectedItem="{Binding DisassemblyLength}" />
+                    </StackPanel>
+                    <StackPanel Width="210">
+                      <TextBlock Text="读取方式" Classes="caption" />
+                      <ComboBox ItemsSource="{Binding MemoryReadMethods}" SelectedItem="{Binding SelectedMemoryReadMethod}" />
+                    </StackPanel>
+                    <Button Classes="primary" Content="反编译" Command="{Binding DisassembleCommand}" VerticalAlignment="Bottom" />
+                    <Button Classes="soft" Content="单步" Command="{Binding StepIntoCommand}"
+                            IsEnabled="{Binding IsExecutionStopped}" VerticalAlignment="Bottom" />
+                    <Button Classes="soft" Content="步过" Command="{Binding StepOverCommand}"
+                            IsEnabled="{Binding IsExecutionStopped}" VerticalAlignment="Bottom" />
+                    <Button Classes="soft" Content="继续执行" Command="{Binding ContinueExecutionCommand}"
+                            IsEnabled="{Binding IsExecutionStopped}" VerticalAlignment="Bottom" />
+                    <CheckBox Content="断点应用到所有线程" IsChecked="{Binding BreakpointAllThreads}"
+                              VerticalAlignment="Bottom" Margin="0,0,0,7"
+                              ToolTip.Tip="{Binding BreakpointCapacityText}" />
+                    <StackPanel VerticalAlignment="Center" Margin="8,0">
+                      <TextBlock Text="实际地址 / 状态" Classes="caption" />
+                      <TextBlock Text="{Binding EffectiveDisassemblyAddressText}" Classes="mono" FontWeight="Bold" />
+                      <TextBlock Text="{Binding DebugExecutionStatus}" Classes="caption" TextWrapping="Wrap" />
+                    </StackPanel>
+                  </WrapPanel>
+                  <TextBlock Text="{Binding DisassemblyStatus}" Classes="caption" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Row="1" Background="{DynamicResource Green50}" BorderBrush="{DynamicResource Line}"
+                      BorderThickness="1" CornerRadius="11" Padding="10,8">
+                <TextBlock Text="{Binding DisassemblyAddressSpaceText}" TextWrapping="Wrap" />
+              </Border>
+              <Grid Grid.Row="2" ColumnDefinitions="*,8,360" ColumnSpacing="0" MinWidth="0">
+                <Border Classes="card" Padding="9" MinWidth="0">
+                  <Grid RowDefinitions="Auto,*" RowSpacing="4" MinWidth="0">
+                    <Grid ColumnDefinitions="34,190,145,110,*" Margin="7,0" MinWidth="0">
+                      <TextBlock Text="BP" Classes="caption mono" HorizontalAlignment="Center" />
+                      <TextBlock Grid.Column="1" Text="ADDRESS" Classes="caption mono" />
+                      <TextBlock Grid.Column="2" Text="BYTES" Classes="caption mono" />
+                      <TextBlock Grid.Column="3" Text="INSTR" Classes="caption mono" />
+                      <TextBlock Grid.Column="4" Text="OPERANDS" Classes="caption mono" />
+                    </Grid>
+                    <ListBox Grid.Row="1" ItemsSource="{Binding DisassemblyLines}" Background="Transparent" BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                      <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                      <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="model:DisassemblyLine">
+                          <Border Classes="disasmLine"
+                                  Classes.currentLine="{Binding IsCurrentInstruction}"
+                                  Classes.breakpointLine="{Binding HasBreakpoint}"
+                                  Margin="3,1">
+                            <Grid ColumnDefinitions="34,190,145,110,*" MinWidth="0">
+                              <Button Content="{Binding BreakpointGlyph}"
+                                      Classes="breakpointGutter"
+                                      Classes.active="{Binding HasBreakpoint}"
+                                      ToolTip.Tip="{Binding BreakpointToolTip}"
+                                      Command="{Binding $parent[Window].DataContext.ToggleDisassemblyBreakpointCommand}"
+                                      CommandParameter="{Binding}" />
+                              <TextBlock Grid.Column="1" Text="{Binding Address}" Classes="mono disasmAddress"
+                                         TextWrapping="NoWrap" VerticalAlignment="Center" />
+                              <TextBlock Grid.Column="2" Text="{Binding Bytes}" Classes="mono disasmBytes"
+                                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                              <TextBlock Grid.Column="3" Text="{Binding Mnemonic}" Classes="mono disasmMnemonic"
+                                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                              <TextBlock Grid.Column="4" Text="{Binding Operand}" Classes="mono disasmOperand"
+                                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            </Grid>
+                          </Border>
+                        </DataTemplate>
+                      </ListBox.ItemTemplate>
+                    </ListBox>
+                  </Grid>
+                </Border>
+
+                <GridSplitter Grid.Column="1" ResizeDirection="Columns" ResizeBehavior="PreviousAndNext"
+                              ShowsPreview="False" Background="Transparent" />
+
+                <Border Grid.Column="2" Classes="card" Padding="12" Margin="10,0,0,0" MinWidth="260">
+                  <Grid RowDefinitions="Auto,Auto,Auto,*" RowSpacing="8" MinWidth="0">
+                    <TextBlock Text="寄存器 / 最近断点" FontWeight="Bold" FontSize="{DynamicResource FontLg}" />
+                    <TextBlock Grid.Row="1" Text="{Binding DebugExecutionStatus}" Classes="caption"
+                               TextWrapping="Wrap" />
+                    <CheckBox Grid.Row="2" Content="展开全部寄存器" IsChecked="{Binding ShowAllRegisters}" />
+                    <ListBox Grid.Row="3" ItemsSource="{Binding RegisterRows}" Background="Transparent" BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                      <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
+                      <ListBox.ItemTemplate>
+                        <DataTemplate x:DataType="model:RegisterValue">
+                          <Border Classes="registerRow">
+                            <Border.ContextMenu>
+                              <ContextMenu>
+                                <MenuItem Header="复制值" Click="CopyRegisterValue_OnClick" />
+                                <Separator />
+                                <MenuItem Header="查看内存" IsEnabled="{Binding IsAddressValue}"
+                                          Click="ViewRegisterMemory_OnClick" />
+                                <MenuItem Header="跳转至指定地址" IsEnabled="{Binding IsAddressValue}"
+                                          Click="JumpRegisterDisassembly_OnClick" />
+                              </ContextMenu>
+                            </Border.ContextMenu>
+                            <Grid ColumnDefinitions="64,100,190,*" ColumnSpacing="8" MinWidth="0">
+                              <TextBlock Text="{Binding Group}" Classes="caption" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Grid.Column="1" Text="{Binding Name}" Classes="mono registerName"
+                                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Grid.Column="2" Text="{Binding Value}" Classes="mono registerValue"
+                                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Grid.Column="3" Text="{Binding Note}" Classes="caption"
+                                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                            </Grid>
+                          </Border>
+                        </DataTemplate>
+                      </ListBox.ItemTemplate>
+                    </ListBox>
+                  </Grid>
+                </Border>
+              </Grid>
+            </Grid>
+
+            <!-- Restore closed tabs -->
+            <StackPanel Grid.Row="2" IsVisible="{Binding !HasOpenWorkspaceTabs}" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10">
+              <TextBlock Text="所有编辑器标签都已关闭" Classes="heading" />
+              <TextBlock Text="从下方选择一个功能重新打开。" Classes="caption" />
+            </StackPanel>
+            <Border Grid.Row="2" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="12" Padding="8"
+                    CornerRadius="11" Background="#EAF5EE" BorderBrush="{DynamicResource Line}" BorderThickness="1">
+              <WrapPanel ItemSpacing="5" LineSpacing="5">
+                <Button Content="元数据" Classes="soft" IsVisible="{Binding IsMetadataTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="metadata" />
+                <Button Content="maps" Classes="soft" IsVisible="{Binding IsMapsTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="maps" />
+                <Button Content="内存" Classes="soft" IsVisible="{Binding IsMemoryTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="memory" />
+                <Button Content="内存搜索" Classes="soft" IsVisible="{Binding IsMemorySearchTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="search" />
+                <Button Content="反编译" Classes="soft" IsVisible="{Binding IsBreakpointsTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="breakpoints" />
+              </WrapPanel>
+            </Border>
+          </Grid>
+
+          </Grid>
+
+          <ScrollViewer IsVisible="{Binding IsSettingsPage}" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="28" MaxWidth="900" Spacing="16">
+              <TextBlock Text="APPEARANCE" Foreground="{DynamicResource Green700}" FontWeight="Bold" FontSize="{DynamicResource FontXs}" />
+              <TextBlock Text="界面" FontSize="{DynamicResource FontTitle}" FontWeight="Bold" />
+              <TextBlock Text="调整调试器的信息密度和阅读体验。侧栏、标签和表格会根据可用空间重新布局。" Classes="caption" TextWrapping="Wrap" />
+              <Border Classes="card">
+                <StackPanel Spacing="16">
+                  <WrapPanel ItemSpacing="12" LineSpacing="8">
+                    <StackPanel Width="520" MaxWidth="720">
+                      <TextBlock Text="字体大小" FontWeight="Bold" FontSize="{DynamicResource FontLg}" />
+                      <TextBlock Text="范围 85%–200%，设置自动保存在本机。" Classes="caption" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Button Content="恢复默认" Command="{Binding RestoreFontScaleCommand}" Classes="soft" />
+                  </WrapPanel>
+                  <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                    <TextBlock Text="较小" VerticalAlignment="Center" />
+                    <Slider Grid.Column="1" Minimum="85" Maximum="200" TickFrequency="5" IsSnapToTickEnabled="True" Value="{Binding FontScale, Mode=TwoWay}" />
+                    <TextBlock Grid.Column="2" Text="{Binding FontScaleText}" FontWeight="Bold" VerticalAlignment="Center" />
+                  </Grid>
+                  <WrapPanel ItemSpacing="8" LineSpacing="8">
+                    <Button MinWidth="145" Content="85%  紧凑" Command="{Binding SetFontScaleCommand}" CommandParameter="85" />
+                    <Button MinWidth="145" Content="100%  默认" Command="{Binding SetFontScaleCommand}" CommandParameter="100" />
+                    <Button MinWidth="145" Content="150%  大号" Command="{Binding SetFontScaleCommand}" CommandParameter="150" />
+                    <Button MinWidth="145" Content="200%  超大" Command="{Binding SetFontScaleCommand}" CommandParameter="200" />
+                  </WrapPanel>
+                  <Border Background="{DynamicResource Green50}" CornerRadius="12" Padding="16">
+                    <StackPanel>
+                      <TextBlock Text="实时预览" Classes="caption" />
+                      <TextBlock Text="KernelDBG 调试信息" FontSize="{DynamicResource FontXl}" FontWeight="Bold" TextWrapping="Wrap" />
+                      <SelectableTextBlock Text="0x0000007f8a10c000 · register_user_hw_breakpoint" Classes="mono" TextWrapping="Wrap" />
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+        </Grid>
+      </Grid>
+
+    </Grid>
+
+    <!-- Floating progress/errors never alter workbench geometry. -->
+    <StackPanel Grid.Row="1" Panel.ZIndex="400" HorizontalAlignment="Right" VerticalAlignment="Top"
+                MaxWidth="520" Margin="14" Spacing="7">
+      <Border IsVisible="{Binding HasError}" Background="#FFF8F6" BorderBrush="#E6A89D"
+              BorderThickness="1" CornerRadius="11" Padding="12,9" BoxShadow="0 5 18 0 #24000000">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+          <TextBlock Text="{Binding ErrorMessage}" Foreground="#8E3328" TextWrapping="Wrap" MaxHeight="150" />
+          <Button Grid.Column="1" Content="关闭" Command="{Binding DismissErrorCommand}" Background="Transparent" Foreground="#8E3328" />
+        </Grid>
+      </Border>
+      <Border IsVisible="{Binding HasBusyText}" Background="#F7FFF9" BorderBrush="{DynamicResource Green100}"
+              BorderThickness="1" CornerRadius="11" Padding="12,9" BoxShadow="0 5 18 0 #24000000">
+        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
+          <ProgressBar Width="70" IsIndeterminate="True" VerticalAlignment="Center" />
+          <TextBlock Grid.Column="1" Text="{Binding BusyText}" Foreground="{DynamicResource Green800}"
+                     TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+    </StackPanel>
+
+    <!-- In-window modal confirmation for device/process context switches. -->
+    <Border Grid.RowSpan="3" ZIndex="1000" IsVisible="{Binding IsConfirmationVisible}" Background="#780F241B">
+      <Border Width="560" MaxWidth="760" Margin="24" Padding="22" CornerRadius="15"
+              Background="White" BorderBrush="{DynamicResource Line}" BorderThickness="1"
+              HorizontalAlignment="Center" VerticalAlignment="Center" BoxShadow="0 12 32 0 #40000000">
+        <StackPanel Spacing="14">
+          <TextBlock Text="{Binding ConfirmationTitle}" FontSize="{DynamicResource FontXl}" FontWeight="Bold" TextWrapping="Wrap" />
+          <TextBlock Text="{Binding ConfirmationMessage}" Classes="caption" TextWrapping="Wrap" />
+          <Border Background="#FFF5E8" CornerRadius="9" Padding="10">
+            <TextBlock Text="切换后，当前右侧工作区信息不会保存。" Foreground="#765318" TextWrapping="Wrap" />
+          </Border>
+          <WrapPanel HorizontalAlignment="Right" ItemSpacing="8" LineSpacing="8">
+            <Button x:Name="CancelConfirmationButton" Content="取消" Classes="soft" Command="{Binding CancelSwitchCommand}" />
+            <Button Content="确认切换" Classes="primary" Command="{Binding ConfirmSwitchCommand}" />
+          </WrapPanel>
+        </StackPanel>
+      </Border>
+    </Border>
+
+    <Border Grid.Row="2" Background="White" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Padding="14,6" MinHeight="32">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+        <TextBlock Text="{Binding FooterStatus}" Classes="caption" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Column="1" Text="kernel/process_vm read · Capstone ARM64 · Bridge v2" Classes="caption"
+                   TextTrimming="CharacterEllipsis" MaxWidth="430" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

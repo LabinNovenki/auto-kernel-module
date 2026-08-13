@@ -1,52 +1,420 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/hw_breakpoint.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/ptrace.h>
+#include <linux/rculist.h>
 #include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/task_work.h>
+#include <asm/debug-monitors.h>
 #include <asm/ptrace.h>
 #include "akdbg_internal.h"
+
+enum akdbg_bp_state {
+	AKDBG_BP_ARMED = 0,
+	AKDBG_BP_PARK_PENDING,
+	AKDBG_BP_STOPPED,
+	AKDBG_BP_RESUMING,
+	AKDBG_BP_STEPPING,
+	AKDBG_BP_REARM_PENDING,
+	AKDBG_BP_DISABLED,
+	AKDBG_BP_DETACHED,
+};
+
+enum akdbg_work_action {
+	AKDBG_WORK_PARK_HIT = 1,
+	AKDBG_WORK_REARM_CONTINUE,
+	AKDBG_WORK_REARM_AND_PARK,
+};
+
+struct akdbg_bp_work {
+	struct callback_head work;
+	struct akdbg_breakpoint *slot;
+	u32 action;
+	struct akdbg_event event;
+};
 
 static LIST_HEAD(breakpoints);
 static DEFINE_MUTEX(breakpoints_lock);
 static atomic_t next_handle = ATOMIC_INIT(1);
 static atomic64_t next_sequence = ATOMIC64_INIT(0);
 
+void akdbg_event_push_watch_expired(u32 rule_handle)
+{
+	struct akdbg_event event = {
+		.sequence = atomic64_inc_return(&next_sequence),
+		.timestamp_ns = ktime_get_ns(),
+		.event_flags = AKDBG_EVENT_WATCH_EXPIRED,
+		.rule_handle = rule_handle,
+	};
+
+	akdbg_event_push(&event);
+}
+
+static void akdbg_bp_work_run(struct callback_head *callback);
+static int akdbg_single_step_hit(struct pt_regs *regs, unsigned long esr);
+static int akdbg_detach_slot(struct akdbg_breakpoint *slot);
+
+static struct step_hook akdbg_step_hook = {
+	.fn = akdbg_single_step_hit,
+};
+
 static struct task_struct *akdbg_bp_get_task(pid_t tid)
 {
 	struct task_struct *task;
+
 	rcu_read_lock();
 	task = find_task_by_vpid(tid);
-	if (task) get_task_struct(task);
+	if (task)
+		get_task_struct(task);
 	rcu_read_unlock();
 	return task;
+}
+
+static void akdbg_slot_put(struct akdbg_breakpoint *slot)
+{
+	if (refcount_dec_and_test(&slot->refs))
+		kfree(slot);
+}
+
+static void akdbg_capture_event(struct akdbg_breakpoint *slot,
+				struct pt_regs *regs,
+				struct akdbg_event *event)
+{
+	int index;
+
+	memset(event, 0, sizeof(*event));
+	event->sequence = atomic64_inc_return(&next_sequence);
+	event->timestamp_ns = ktime_get_ns();
+	event->address = slot->address;
+	event->pc = instruction_pointer(regs);
+	event->sp = user_stack_pointer(regs);
+	event->pid = task_tgid_nr(current);
+	event->tid = task_pid_nr(current);
+	event->handle = slot->handle;
+	event->type = slot->type;
+	event->reg_flags = AKDBG_EVENT_REGS_GP;
+	event->event_flags = slot->base_event_flags;
+	event->rule_handle = slot->rule_handle;
+	event->stop_reason = slot->stop_reason;
+	for (index = 0; index < AKDBG_GP_REG_COUNT; index++)
+		event->regs[index] = regs->regs[index];
+	event->pstate = regs->pstate;
+}
+
+static void akdbg_retire_removed_slot(struct akdbg_breakpoint *slot)
+{
+	mutex_lock(&breakpoints_lock);
+	if (!atomic_read(&slot->detached) && atomic_read(&slot->removed) &&
+	    atomic_read(&slot->state) == AKDBG_BP_DISABLED)
+		akdbg_detach_slot(slot);
+	mutex_unlock(&breakpoints_lock);
+}
+
+static void akdbg_wait_and_resume(struct akdbg_breakpoint *slot)
+{
+	struct akdbg_event event;
+	bool retire = false;
+	bool timed_out = false;
+	long wait_ret;
+	int action;
+
+	if (slot->timeout_ms) {
+		wait_ret = wait_event_killable_timeout(slot->resume_wait,
+			atomic_read(&slot->detached) ||
+			atomic_read(&slot->state) != AKDBG_BP_STOPPED,
+			msecs_to_jiffies(slot->timeout_ms));
+	} else {
+		wait_ret = wait_event_killable(slot->resume_wait,
+			atomic_read(&slot->detached) ||
+			atomic_read(&slot->state) != AKDBG_BP_STOPPED);
+	}
+	if (atomic_read(&slot->detached))
+		return;
+
+	if (slot->timeout_ms && wait_ret == 0) {
+		mutex_lock(&slot->control_lock);
+		if (!atomic_read(&slot->detached) &&
+		    atomic_read(&slot->state) == AKDBG_BP_STOPPED) {
+			atomic_set(&slot->state, AKDBG_BP_DISABLED);
+			timed_out = true;
+			retire = atomic_read(&slot->removed) != 0;
+		}
+		mutex_unlock(&slot->control_lock);
+		if (timed_out) {
+			akdbg_capture_event(slot, task_pt_regs(current), &event);
+			event.event_flags |= AKDBG_EVENT_AUTO_RESUMED |
+				AKDBG_EVENT_BREAKPOINT_DISABLED;
+			akdbg_event_push(&event);
+			if (retire)
+				akdbg_retire_removed_slot(slot);
+		}
+		return;
+	}
+	if (wait_ret < 0)
+		return;
+
+	mutex_lock(&slot->control_lock);
+	if (atomic_read(&slot->detached) ||
+	    atomic_read(&slot->state) != AKDBG_BP_RESUMING) {
+		mutex_unlock(&slot->control_lock);
+		return;
+	}
+	action = atomic_read(&slot->resume_action);
+	if (action != AKDBG_RESUME_CONTINUE &&
+	    action != AKDBG_RESUME_SINGLE_STEP) {
+		atomic_set(&slot->state, AKDBG_BP_DISABLED);
+		mutex_unlock(&slot->control_lock);
+		return;
+	}
+	if (atomic_read(&slot->removed) && action == AKDBG_RESUME_CONTINUE) {
+		atomic_set(&slot->state, AKDBG_BP_DISABLED);
+		retire = true;
+	} else {
+		reinit_completion(&slot->step_finished);
+		akdbg_user_enable_single_step(current);
+		atomic_set(&slot->step_active, 1);
+		atomic_set(&slot->state, AKDBG_BP_STEPPING);
+	}
+	mutex_unlock(&slot->control_lock);
+	if (retire)
+		akdbg_retire_removed_slot(slot);
+}
+
+static int akdbg_schedule_bp_work(struct akdbg_breakpoint *slot, u32 action,
+				  const struct akdbg_event *event)
+{
+	struct akdbg_bp_work *work;
+	int ret;
+
+	work = kzalloc(sizeof(*work), GFP_ATOMIC);
+	if (!work)
+		return -ENOMEM;
+	if (!refcount_inc_not_zero(&slot->refs)) {
+		kfree(work);
+		return -ENOENT;
+	}
+	work->slot = slot;
+	work->action = action;
+	if (event)
+		work->event = *event;
+	work->work.func = akdbg_bp_work_run;
+	ret = akdbg_task_work_add(current, &work->work, TWA_RESUME);
+	if (ret) {
+		akdbg_slot_put(slot);
+		kfree(work);
+	}
+	return ret;
+}
+
+/*
+ * This runs on the target task immediately before it returns to userspace.
+ * Unlike the perf overflow callback, task-work may sleep, so parking here
+ * preserves the exact userspace register frame without blocking exception
+ * context or the independent bridge process.
+ */
+static void akdbg_bp_work_run(struct callback_head *callback)
+{
+	struct akdbg_bp_work *work = container_of(callback, struct akdbg_bp_work,
+						  work);
+	struct akdbg_breakpoint *slot = work->slot;
+	bool park = false;
+
+	mutex_lock(&slot->control_lock);
+	if (atomic_read(&slot->detached)) {
+		mutex_unlock(&slot->control_lock);
+		goto out;
+	}
+
+	switch (work->action) {
+	case AKDBG_WORK_PARK_HIT:
+		atomic_set(&slot->state, AKDBG_BP_STOPPED);
+		work->event.event_flags |= AKDBG_EVENT_STOPPED |
+			AKDBG_EVENT_BREAKPOINT_DISABLED;
+		park = true;
+		break;
+	case AKDBG_WORK_REARM_CONTINUE:
+		akdbg_perf_event_enable(slot->event);
+		atomic_set(&slot->state, AKDBG_BP_ARMED);
+		break;
+	case AKDBG_WORK_REARM_AND_PARK:
+		if (!atomic_read(&slot->removed))
+			akdbg_perf_event_enable(slot->event);
+		atomic_set(&slot->state, AKDBG_BP_STOPPED);
+		work->event.event_flags |= AKDBG_EVENT_STOPPED |
+			AKDBG_EVENT_SINGLE_STEP;
+		if (atomic_read(&slot->removed))
+			work->event.event_flags |=
+				AKDBG_EVENT_BREAKPOINT_DISABLED;
+		park = true;
+		break;
+	default:
+		atomic_set(&slot->state, AKDBG_BP_DISABLED);
+		break;
+	}
+	mutex_unlock(&slot->control_lock);
+
+	if (park)
+		akdbg_event_push(&work->event);
+	if (!park)
+		goto out;
+	akdbg_wait_and_resume(slot);
+
+out:
+	akdbg_slot_put(slot);
+	kfree(work);
+}
+
+struct akdbg_breakpoint *akdbg_prepare_watch_stop(struct file *owner,
+						 u32 rule_handle,
+						 u32 stop_reason,
+						 u32 timeout_ms)
+{
+	struct akdbg_breakpoint *slot;
+	unsigned int count = 0;
+	struct akdbg_breakpoint *it;
+
+	if (!owner || !rule_handle)
+		return ERR_PTR(-EINVAL);
+	slot = kzalloc(sizeof(*slot), GFP_KERNEL);
+	if (!slot)
+		return ERR_PTR(-ENOMEM);
+	slot->owner = owner;
+	slot->handle = atomic_inc_return(&next_handle);
+	slot->tid = task_pid_nr(current);
+	slot->type = AKDBG_BP_EXECUTE;
+	slot->address = instruction_pointer(task_pt_regs(current));
+	slot->base_event_flags = AKDBG_EVENT_EARLY_STOP;
+	slot->rule_handle = rule_handle;
+	slot->stop_reason = stop_reason;
+	slot->timeout_ms = timeout_ms;
+	atomic_set(&slot->state, AKDBG_BP_STOPPED);
+	atomic_set(&slot->detached, 0);
+	atomic_set(&slot->removed, 1);
+	atomic_set(&slot->step_active, 0);
+	atomic_set(&slot->resume_action, 0);
+	init_waitqueue_head(&slot->resume_wait);
+	init_completion(&slot->step_finished);
+	mutex_init(&slot->control_lock);
+	/* One reference belongs to the list and one to the running task-work. */
+	refcount_set(&slot->refs, 2);
+
+	mutex_lock(&breakpoints_lock);
+	list_for_each_entry(it, &breakpoints, node)
+		count++;
+	if (count >= AKDBG_MAX_BREAKPOINTS) {
+		mutex_unlock(&breakpoints_lock);
+		akdbg_slot_put(slot);
+		akdbg_slot_put(slot);
+		return ERR_PTR(-ENOSPC);
+	}
+	list_add_tail_rcu(&slot->node, &breakpoints);
+	mutex_unlock(&breakpoints_lock);
+	return slot;
+}
+
+void akdbg_run_prepared_watch_stop(struct akdbg_breakpoint *slot)
+{
+	struct akdbg_event event;
+
+	if (!slot || IS_ERR(slot))
+		return;
+	akdbg_capture_event(slot, task_pt_regs(current), &event);
+	event.event_flags |= AKDBG_EVENT_STOPPED |
+		AKDBG_EVENT_BREAKPOINT_DISABLED;
+	akdbg_event_push(&event);
+	akdbg_wait_and_resume(slot);
+	akdbg_slot_put(slot);
 }
 
 static void akdbg_bp_hit(struct perf_event *bp, struct perf_sample_data *data,
 			 struct pt_regs *regs)
 {
 	struct akdbg_breakpoint *slot = bp->overflow_handler_context;
-	struct akdbg_event event = { };
+	struct akdbg_event event;
 
-	event.sequence = atomic64_inc_return(&next_sequence);
-	event.timestamp_ns = ktime_get_ns();
-	event.address = slot->address;
-	event.pc = instruction_pointer(regs);
-	event.sp = user_stack_pointer(regs);
-	event.pid = task_tgid_nr(current);
-	event.tid = task_pid_nr(current);
-	event.handle = slot->handle;
-	event.type = slot->type;
-	akdbg_event_push(&event);
+	(void)data;
+	if (atomic_cmpxchg(&slot->state, AKDBG_BP_ARMED,
+			   AKDBG_BP_PARK_PENDING) != AKDBG_BP_ARMED)
+		return;
+
+	/* Prevent returning to the same PC with an armed custom overflow handler. */
+	akdbg_perf_event_disable_local(bp);
+	akdbg_capture_event(slot, regs, &event);
+	if (akdbg_schedule_bp_work(slot, AKDBG_WORK_PARK_HIT, &event)) {
+		/* Fail open: keep the event disabled and let the target run. */
+		atomic_set(&slot->state, AKDBG_BP_DISABLED);
+		event.event_flags = AKDBG_EVENT_BREAKPOINT_DISABLED;
+		akdbg_event_push(&event);
+	}
 }
 
-int akdbg_set_breakpoint(struct akdbg_breakpoint_request *req)
+static int akdbg_single_step_hit(struct pt_regs *regs, unsigned long esr)
+{
+	struct akdbg_breakpoint *slot;
+	struct akdbg_event event;
+	u32 action;
+	int ret = DBG_HOOK_ERROR;
+
+	(void)esr;
+	rcu_read_lock();
+	list_for_each_entry_rcu(slot, &breakpoints, node) {
+		if (slot->tid != task_pid_nr(current) ||
+		    atomic_cmpxchg(&slot->step_active, 1, 0) != 1)
+			continue;
+		if (!refcount_inc_not_zero(&slot->refs))
+			break;
+
+		action = atomic_read(&slot->resume_action);
+		akdbg_user_disable_single_step(current);
+		complete(&slot->step_finished);
+		if (atomic_read(&slot->detached)) {
+			akdbg_slot_put(slot);
+			ret = DBG_HOOK_HANDLED;
+			break;
+		}
+
+		atomic_set(&slot->state, AKDBG_BP_REARM_PENDING);
+		if (action == AKDBG_RESUME_SINGLE_STEP) {
+			akdbg_capture_event(slot, regs, &event);
+			if (akdbg_schedule_bp_work(slot,
+						   AKDBG_WORK_REARM_AND_PARK,
+						   &event))
+				atomic_set(&slot->state, AKDBG_BP_DISABLED);
+		} else if (akdbg_schedule_bp_work(slot,
+						 AKDBG_WORK_REARM_CONTINUE, NULL)) {
+			atomic_set(&slot->state, AKDBG_BP_DISABLED);
+		}
+		akdbg_slot_put(slot);
+		ret = DBG_HOOK_HANDLED;
+		break;
+	}
+	rcu_read_unlock();
+	return ret;
+}
+
+int akdbg_breakpoints_init(void)
+{
+	INIT_LIST_HEAD(&akdbg_step_hook.node);
+	akdbg_register_user_step_hook(&akdbg_step_hook);
+	return 0;
+}
+
+void akdbg_breakpoints_exit(void)
+{
+	akdbg_unregister_user_step_hook(&akdbg_step_hook);
+}
+
+int akdbg_set_breakpoint(struct file *owner,
+			 struct akdbg_breakpoint_request *req)
 {
 	struct perf_event_attr attr;
 	struct akdbg_breakpoint *slot;
 	struct task_struct *task;
 	int ret = 0;
 
-	if (!req->address || !req->length)
+	if (!owner || !req->address || !req->length)
 		return -EINVAL;
 	task = akdbg_bp_get_task(req->tid);
 	if (!task)
@@ -56,73 +424,221 @@ int akdbg_set_breakpoint(struct akdbg_breakpoint_request *req)
 		goto out_task;
 
 	slot = kzalloc(sizeof(*slot), GFP_KERNEL);
-	if (!slot) { ret = -ENOMEM; goto out_task; }
+	if (!slot) {
+		ret = -ENOMEM;
+		goto out_task;
+	}
+	slot->owner = owner;
 	slot->handle = atomic_inc_return(&next_handle);
 	slot->tid = task_pid_nr(task);
 	slot->type = req->type;
 	slot->address = req->address;
+	atomic_set(&slot->state, AKDBG_BP_ARMED);
+	atomic_set(&slot->detached, 0);
+	atomic_set(&slot->removed, 0);
+	atomic_set(&slot->step_active, 0);
+	atomic_set(&slot->resume_action, 0);
+	init_waitqueue_head(&slot->resume_wait);
+	init_completion(&slot->step_finished);
+	mutex_init(&slot->control_lock);
+	refcount_set(&slot->refs, 1);
 
 	ptrace_breakpoint_init(&attr);
 	attr.bp_addr = req->address;
 	attr.bp_len = req->length;
 	switch (req->type) {
-	case AKDBG_BP_EXECUTE: attr.bp_type = HW_BREAKPOINT_X; break;
-	case AKDBG_BP_WRITE: attr.bp_type = HW_BREAKPOINT_W; break;
-	case AKDBG_BP_READWRITE: attr.bp_type = HW_BREAKPOINT_RW; break;
-	default: ret = -EINVAL; goto out_slot;
+	case AKDBG_BP_EXECUTE:
+		attr.bp_type = HW_BREAKPOINT_X;
+		break;
+	case AKDBG_BP_WRITE:
+		attr.bp_type = HW_BREAKPOINT_W;
+		break;
+	case AKDBG_BP_READWRITE:
+		attr.bp_type = HW_BREAKPOINT_RW;
+		break;
+	default:
+		ret = -EINVAL;
+		goto out_slot;
 	}
 
 	mutex_lock(&breakpoints_lock);
 	{
 		unsigned int count = 0;
 		struct akdbg_breakpoint *it;
-		list_for_each_entry(it, &breakpoints, node) count++;
-		if (count >= AKDBG_MAX_BREAKPOINTS) { ret = -ENOSPC; goto out_unlock; }
+
+		list_for_each_entry(it, &breakpoints, node)
+			count++;
+		if (count >= AKDBG_MAX_BREAKPOINTS) {
+			ret = -ENOSPC;
+			goto out_unlock;
+		}
 	}
-	slot->event = akdbg_register_task_breakpoint(&attr, akdbg_bp_hit, slot, task);
+	slot->event = akdbg_register_task_breakpoint(&attr, akdbg_bp_hit, slot,
+						     task);
 	if (IS_ERR(slot->event)) {
 		ret = PTR_ERR(slot->event);
+		slot->event = NULL;
 		goto out_unlock;
 	}
-	list_add_tail(&slot->node, &breakpoints);
+	list_add_tail_rcu(&slot->node, &breakpoints);
 	req->handle = slot->handle;
 	mutex_unlock(&breakpoints_lock);
 	put_task_struct(task);
 	return 0;
+
 out_unlock:
 	mutex_unlock(&breakpoints_lock);
 out_slot:
-	kfree(slot);
+	akdbg_slot_put(slot);
 out_task:
 	put_task_struct(task);
 	return ret;
 }
 
-int akdbg_clear_breakpoint(u32 handle)
+int akdbg_resume_breakpoint(struct file *owner, u32 handle, u32 action)
 {
-	struct akdbg_breakpoint *slot, *tmp;
+	struct akdbg_breakpoint *slot;
 	int ret = -ENOENT;
+
+	if (action != AKDBG_RESUME_CONTINUE &&
+	    action != AKDBG_RESUME_SINGLE_STEP)
+		return -EINVAL;
+
 	mutex_lock(&breakpoints_lock);
-	list_for_each_entry_safe(slot, tmp, &breakpoints, node) {
-		if (slot->handle != handle) continue;
-		list_del(&slot->node);
-		akdbg_unregister_task_breakpoint(slot->event);
-		kfree(slot);
-		ret = 0;
+	list_for_each_entry(slot, &breakpoints, node) {
+		if (slot->handle != handle)
+			continue;
+		if (slot->owner != owner) {
+			ret = -EPERM;
+			break;
+		}
+		mutex_lock(&slot->control_lock);
+		if (atomic_read(&slot->detached)) {
+			ret = -ENOENT;
+		} else if (atomic_read(&slot->state) != AKDBG_BP_STOPPED) {
+			ret = -EALREADY;
+		} else {
+			atomic_set(&slot->resume_action, action);
+			atomic_set(&slot->state, AKDBG_BP_RESUMING);
+			wake_up_all(&slot->resume_wait);
+			ret = 0;
+		}
+		mutex_unlock(&slot->control_lock);
 		break;
 	}
 	mutex_unlock(&breakpoints_lock);
 	return ret;
 }
 
+static int akdbg_detach_slot(struct akdbg_breakpoint *slot)
+{
+	bool stepping;
+	long waited;
+
+	mutex_lock(&slot->control_lock);
+	atomic_set(&slot->detached, 1);
+	atomic_set(&slot->state, AKDBG_BP_DETACHED);
+	stepping = atomic_read(&slot->step_active) != 0;
+	mutex_unlock(&slot->control_lock);
+	wake_up_all(&slot->resume_wait);
+	if (stepping) {
+		waited = wait_for_completion_timeout(&slot->step_finished,
+						     msecs_to_jiffies(1000));
+		if (!waited) {
+			mutex_lock(&slot->control_lock);
+			atomic_set(&slot->detached, 0);
+			atomic_set(&slot->state, AKDBG_BP_DISABLED);
+			mutex_unlock(&slot->control_lock);
+			return -EBUSY;
+		}
+	}
+
+	list_del_rcu(&slot->node);
+	mutex_lock(&slot->control_lock);
+	if (slot->event) {
+		akdbg_unregister_task_breakpoint(slot->event);
+		slot->event = NULL;
+	}
+	mutex_unlock(&slot->control_lock);
+	synchronize_rcu();
+	akdbg_slot_put(slot);
+	return 0;
+}
+
+int akdbg_clear_breakpoint(struct file *owner, u32 handle, u32 *flags)
+{
+	struct akdbg_breakpoint *slot;
+	struct perf_event *event = NULL;
+	u32 request_flags;
+	int ret = -ENOENT;
+
+	if (!flags)
+		return -EINVAL;
+	request_flags = *flags;
+	*flags = 0;
+	if (request_flags & ~AKDBG_CLEAR_PRESERVE_STOPPED)
+		return -EINVAL;
+
+	mutex_lock(&breakpoints_lock);
+	list_for_each_entry(slot, &breakpoints, node) {
+		if (slot->handle != handle)
+			continue;
+		if (slot->owner != owner) {
+			ret = -EPERM;
+			break;
+		}
+		/*
+		 * Removing a breakpoint from the debugger UI must not implicitly
+		 * continue a thread that is already stopped on it. Keep the disabled
+		 * event and slot as a private execution token until Resume or teardown.
+		 */
+		if (request_flags & AKDBG_CLEAR_PRESERVE_STOPPED) {
+			mutex_lock(&slot->control_lock);
+			if (!atomic_read(&slot->detached) &&
+			    atomic_read(&slot->state) == AKDBG_BP_STOPPED) {
+				atomic_set(&slot->removed, 1);
+				event = slot->event;
+				slot->event = NULL;
+				*flags = AKDBG_CLEAR_STOP_RETAINED;
+				ret = 0;
+				mutex_unlock(&slot->control_lock);
+				if (event)
+					akdbg_unregister_task_breakpoint(event);
+				break;
+			}
+			mutex_unlock(&slot->control_lock);
+		}
+		ret = akdbg_detach_slot(slot);
+		break;
+	}
+	mutex_unlock(&breakpoints_lock);
+	return ret;
+}
+
+void akdbg_clear_file_breakpoints(struct file *owner)
+{
+	struct akdbg_breakpoint *slot, *tmp;
+
+	mutex_lock(&breakpoints_lock);
+	list_for_each_entry_safe(slot, tmp, &breakpoints, node) {
+		if (slot->owner != owner)
+			continue;
+		if (akdbg_detach_slot(slot))
+			pr_warn("akdbg: breakpoint %u is still single-stepping\n",
+				slot->handle);
+	}
+	mutex_unlock(&breakpoints_lock);
+}
+
 void akdbg_clear_all_breakpoints(void)
 {
 	struct akdbg_breakpoint *slot, *tmp;
+
 	mutex_lock(&breakpoints_lock);
 	list_for_each_entry_safe(slot, tmp, &breakpoints, node) {
-		list_del(&slot->node);
-		akdbg_unregister_task_breakpoint(slot->event);
-		kfree(slot);
+		if (akdbg_detach_slot(slot))
+			pr_warn("akdbg: breakpoint %u is still single-stepping\n",
+				slot->handle);
 	}
 	mutex_unlock(&breakpoints_lock);
 }

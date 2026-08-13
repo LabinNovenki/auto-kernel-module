@@ -1,0 +1,9 @@
+bin/
+obj/
+Tests/bin/
+Tests/obj/
+Tests/Native/akdbg-breakpoint-target
+.vs/
+.idea/
+*.user
+*.suo

@@ -2,12 +2,18 @@
 #ifndef AKDBG_INTERNAL_H
 #define AKDBG_INTERNAL_H
 
+#include <linux/completion.h>
 #include <linux/fs.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/perf_event.h>
 #include <linux/poll.h>
+#include <linux/refcount.h>
 #include <linux/spinlock.h>
+#include <linux/task_work.h>
+#include <linux/tracepoint.h>
 #include <linux/wait.h>
+#include <asm/debug-monitors.h>
 #include "uapi/akdbg.h"
 
 #define AKDBG_DEVICE_NAME "akdbg"
@@ -17,10 +23,24 @@
 struct akdbg_breakpoint {
 	struct list_head node;
 	struct perf_event *event;
+	struct file *owner;
 	u32 handle;
 	u32 type;
 	pid_t tid;
 	u64 address;
+	u32 base_event_flags;
+	u32 rule_handle;
+	u32 stop_reason;
+	u32 timeout_ms;
+	atomic_t state;
+	atomic_t detached;
+	atomic_t removed;
+	atomic_t step_active;
+	atomic_t resume_action;
+	wait_queue_head_t resume_wait;
+	struct completion step_finished;
+	struct mutex control_lock;
+	refcount_t refs;
 };
 
 int akdbg_authorize_task(struct task_struct *task);
@@ -28,16 +48,48 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int akdbg_read_memory(struct akdbg_read_memory *req);
 int akdbg_query_process(struct akdbg_process_info *req);
 int akdbg_query_address(struct akdbg_address_info *req);
-int akdbg_set_breakpoint(struct akdbg_breakpoint_request *req);
-int akdbg_clear_breakpoint(u32 handle);
+int akdbg_set_breakpoint(struct file *owner,
+			 struct akdbg_breakpoint_request *req);
+int akdbg_clear_breakpoint(struct file *owner, u32 handle, u32 *flags);
+int akdbg_resume_breakpoint(struct file *owner, u32 handle, u32 action);
+struct akdbg_breakpoint *akdbg_prepare_watch_stop(struct file *owner,
+						 u32 rule_handle,
+						 u32 stop_reason,
+						 u32 timeout_ms);
+void akdbg_run_prepared_watch_stop(struct akdbg_breakpoint *slot);
+void akdbg_clear_file_breakpoints(struct file *owner);
 void akdbg_clear_all_breakpoints(void);
+int akdbg_breakpoints_init(void);
+void akdbg_breakpoints_exit(void);
 int akdbg_symbols_init(void);
+int akdbg_tracepoint_register(struct tracepoint *tracepoint, void *probe,
+			      void *data);
+int akdbg_tracepoint_unregister(struct tracepoint *tracepoint, void *probe,
+				void *data);
+struct tracepoint *akdbg_tracepoint_lookup(const char *name);
 struct perf_event *akdbg_register_task_breakpoint(
 	struct perf_event_attr *attr, perf_overflow_handler_t handler,
 	void *context, struct task_struct *task);
 void akdbg_unregister_task_breakpoint(struct perf_event *event);
+void akdbg_perf_event_disable_local(struct perf_event *event);
+void akdbg_perf_event_enable(struct perf_event *event);
+int akdbg_task_work_add(struct task_struct *task, struct callback_head *work,
+			enum task_work_notify_mode mode);
+void akdbg_user_enable_single_step(struct task_struct *task);
+void akdbg_user_disable_single_step(struct task_struct *task);
+void akdbg_register_user_step_hook(struct step_hook *hook);
+void akdbg_unregister_user_step_hook(struct step_hook *hook);
+
+int akdbg_add_watch(struct file *owner, struct akdbg_watch_request *request);
+int akdbg_clear_watch(struct file *owner, u32 handle);
+void akdbg_clear_file_watches(struct file *owner);
+void akdbg_clear_all_watches(void);
+void akdbg_clear_file_state(struct file *owner);
+int akdbg_watches_init(void);
+void akdbg_watches_exit(void);
 
 void akdbg_event_push(const struct akdbg_event *event);
+void akdbg_event_push_watch_expired(u32 rule_handle);
 ssize_t akdbg_event_read(char __user *buf, size_t count, bool nonblock);
 __poll_t akdbg_event_poll(struct file *file, poll_table *wait);
 void akdbg_events_init(void);

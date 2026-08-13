@@ -10,7 +10,11 @@ use Linux IOCTL numbers plus a 64-bit protocol magic, ABI version and command.
 - Query process MM layout and PGD physical address.
 - Query the VMA containing a virtual address.
 - Install execute/write/read-write task-bound hardware breakpoints by TID.
-- Stream fixed-size breakpoint-hit events through `read()`/`poll()`.
+- Park the thread that hit a breakpoint at a sleepable return-to-user boundary.
+- Capture its ARM64 general registers and stream fixed-size hit/step events.
+- Continue or single-step the parked thread, then safely reinstall the breakpoint.
+- Add one-shot early-attach rules for native `exec`, Android process renames, or
+  executable dynamic-library mappings, with UID filtering and a wait-for-match timeout.
 
 Every operation requires `CAP_SYS_PTRACE`; operations targeting a task also use
 `ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS)`. The device is mode `0600`.
@@ -40,9 +44,37 @@ logical breakpoint must be expanded to its existing TIDs, and future thread-crea
 events must add another task-bound event. ARM64 length and alignment constraints
 are validated by the perf subsystem and vary by kernel.
 
-The hit callback only records metadata. It deliberately does not sleep, copy user
-memory, or stop the task in interrupt context. A later stop/resume design should
-use a user-space ptrace controller coordinated with these notifications.
+The perf overflow callback never sleeps. It disables the triggering perf event,
+captures `pt_regs`, and schedules task-work on the hit thread. That task-work runs
+before the thread returns to userspace, publishes the stopped event, and waits on
+a per-breakpoint waitqueue. Because the Android bridge is a separate root process,
+it remains able to service memory/register requests while the target thread is
+parked. Continue and single-step first execute one instruction with the original
+breakpoint disabled; an ARM64 user-step hook then rearms it. This avoids returning
+to the same PC with a custom perf handler still armed, which otherwise causes an
+exception/event storm.
+
+Stopping is thread-scoped: other threads in the same process continue to run and
+may change memory. Clearing a breakpoint, closing its `/dev/akdbg` owner, or
+unloading the module normally wakes every parked thread owned by that breakpoint.
+ABI 4 additionally lets the bridge remove the hardware trigger while retaining an
+already parked thread: the thread remains inspectable until an explicit Continue
+or SingleStep request. Closing the owning file, changing targets, and module unload
+always force-release retained stops. The module requires the ARM64 user-step and
+perf control symbols used by this state machine and refuses to load when they
+cannot be resolved.
+
+ABI 5 adds early-attach rules. The module registers the existing
+`sched_process_exec`, `task_rename`, and Android `android_vh_check_mmap_file`
+tracepoints. A tracepoint callback only matches and queues task-work; the target
+thread is parked at the return-to-user boundary, never inside the tracepoint.
+Rules are one-shot and can optionally filter an exact UID. Exec and library rules
+match the basename; process-name rules follow Linux's 15-character `comm` limit.
+The timeout applies only while a rule is waiting for its first match. An unmatched
+rule becomes inert when that deadline expires. Once matched, the timeout is
+canceled semantically and the stopped thread remains parked until Continue,
+SingleStep, or bridge/file teardown explicitly releases it. Closing the bridge
+always removes rules and releases their stopped threads.
 
 The process query returns a PGD physical address because this is a privileged
 kernel-debugging interface. It intentionally does not return kernel virtual
@@ -79,6 +111,6 @@ kernel ABI changes do not leak into the PC application protocol.
 
 1. Build against the exact target kernel and add compatibility shims.
 2. Add a native Android bridge CLI/daemon and ABI conformance tests.
-3. Add thread enumeration and breakpoint groups (one logical process breakpoint).
-4. Add register snapshots and safe coordinated stop/resume.
-5. Build the selected Windows UI and symbol/disassembly services.
+3. Add future-thread tracking for process-wide logical breakpoints.
+4. Add optional whole-thread-group suspension and FP/SIMD register snapshots.
+5. Implement true call step-over with a temporary return-address breakpoint.

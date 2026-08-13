@@ -42,7 +42,11 @@ internal object KernelModuleManager {
         var process: Process? = null
         try {
             val temporaryPath = "/data/local/tmp/akdbg-${android.os.Process.myPid()}.ko"
-            val loader = "if [ -x /system/bin/insmod ]; then /system/bin/insmod '$temporaryPath'; " +
+            // KernelSU's helper reads the module and invokes init_module from its
+            // privileged daemon domain. On enforcing devices this is more reliable
+            // than executing the toolbox insmod applet from an ordinary su shell.
+            val loader = "if [ -x /data/adb/ksu/bin/ksud ]; then /data/adb/ksu/bin/ksud debug insmod '$temporaryPath'; " +
+                "elif [ -x /system/bin/insmod ]; then /system/bin/insmod '$temporaryPath'; " +
                 "elif [ -x /vendor/bin/insmod ]; then /vendor/bin/insmod '$temporaryPath'; " +
                 "else /system/bin/toybox insmod '$temporaryPath'; fi"
             val command = "umask 077; rm -f '$temporaryPath'; " +
@@ -75,7 +79,7 @@ internal object KernelModuleManager {
             } else {
                 KernelModuleState.Failed(
                     summary = "内核模块安装失败（退出码 ${process.exitValue()}）",
-                    detail = output.ifBlank { "insmod 未返回错误文本，且 /sys/module/akdbg 不存在" }
+                    detail = output.ifBlank { "模块加载器未返回错误文本，且 /sys/module/$MODULE_NAME 不存在" }
                 )
             }
         } catch (error: Exception) {

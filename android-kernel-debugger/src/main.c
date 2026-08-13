@@ -18,6 +18,12 @@ static __poll_t akdbg_poll(struct file *file, poll_table *wait)
 	return akdbg_event_poll(file, wait);
 }
 
+static int akdbg_release(struct inode *inode, struct file *file)
+{
+	akdbg_clear_file_state(file);
+	return 0;
+}
+
 static const struct file_operations akdbg_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = akdbg_ioctl,
@@ -26,6 +32,7 @@ static const struct file_operations akdbg_fops = {
 #endif
 	.read = akdbg_read,
 	.poll = akdbg_poll,
+	.release = akdbg_release,
 };
 
 static struct miscdevice akdbg_device = {
@@ -43,13 +50,28 @@ static int __init akdbg_init(void)
 	if (ret)
 		return ret;
 	akdbg_events_init();
-	return misc_register(&akdbg_device);
+	ret = akdbg_breakpoints_init();
+	if (ret)
+		return ret;
+	ret = akdbg_watches_init();
+	if (ret) {
+		akdbg_breakpoints_exit();
+		return ret;
+	}
+	ret = misc_register(&akdbg_device);
+	if (ret) {
+		akdbg_watches_exit();
+		akdbg_breakpoints_exit();
+	}
+	return ret;
 }
 
 static void __exit akdbg_exit(void)
 {
 	misc_deregister(&akdbg_device);
+	akdbg_watches_exit();
 	akdbg_clear_all_breakpoints();
+	akdbg_breakpoints_exit();
 }
 
 module_init(akdbg_init);

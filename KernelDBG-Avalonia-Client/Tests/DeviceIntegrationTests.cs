@@ -1,0 +1,211 @@
+using KernelDBG.Avalonia.Client.Models;
+using KernelDBG.Avalonia.Client.Services;
+using System.Threading.Channels;
+
+namespace KernelDBG.Avalonia.Client.Tests;
+
+public sealed class DeviceIntegrationTests
+{
+    [Fact]
+    public async Task Full_debug_session_round_trip_when_explicitly_enabled()
+    {
+        if (Environment.GetEnvironmentVariable("AKDBG_DEVICE_SMOKE") != "1") return;
+        var bridge = Environment.GetEnvironmentVariable("AKDBG_BRIDGE_PATH")
+            ?? throw new InvalidOperationException("AKDBG_BRIDGE_PATH is required for device smoke testing");
+
+        await using var session = await DebugSession.CreateAsync(bridge);
+        var device = (await session.ListDevicesAsync()).FirstOrDefault(value => value.State == DeviceState.Device)
+            ?? throw new InvalidOperationException("No authorized ADB device is connected");
+
+        var connection = await session.ConnectAsync(device.Serial);
+        Assert.True(connection.Bridge.ProtocolVersion >= 1);
+        Assert.True(connection.Bridge.MaxRead >= 64);
+
+        var processes = await session.ListProcessesAsync(true);
+        Assert.NotEmpty(processes);
+        var target = processes.FirstOrDefault(value => value.Name.Contains("kerneldbg", StringComparison.OrdinalIgnoreCase))
+            ?? processes.First();
+        var metadata = await session.OpenProcessAsync(target.Pid, target.StartTimeTicks);
+        Assert.Equal(target.Pid, metadata.Pid);
+        Assert.Equal(target.StartTimeTicks, metadata.StartTimeTicks);
+
+        var secondTarget = processes.FirstOrDefault(value => value.Pid != target.Pid);
+        if (secondTarget is not null)
+        {
+            var secondMetadata = await session.OpenProcessAsync(secondTarget.Pid, secondTarget.StartTimeTicks);
+            Assert.Equal(secondTarget.Pid, secondMetadata.Pid);
+            Assert.NotEqual(metadata.MmCookie, secondMetadata.MmCookie);
+            metadata = await session.OpenProcessAsync(target.Pid, target.StartTimeTicks);
+        }
+
+        var threads = await session.ListThreadsAsync();
+        var regions = await session.ListMemoryRegionsAsync();
+        Assert.NotEmpty(threads);
+        Assert.NotEmpty(regions);
+
+        var readable = regions.First(value => value.Permissions.StartsWith('r') && value.End - value.Start >= 64);
+        var address = await session.QueryAddressAsync(readable.Start);
+        Assert.True(address.Mapped);
+        var memory = await session.ReadMemoryAsync(readable.Start, 64, MemoryReadMethod.Kernel);
+        Assert.True(memory.BytesRead > 0);
+        var processVmMemory = await session.ReadMemoryAsync(readable.Start, 64, MemoryReadMethod.ProcessVmRead);
+        Assert.True(processVmMemory.BytesRead > 0);
+
+        var executable = regions.First(value => value.Executable && value.End - value.Start >= 4);
+        var code = await session.ReadMemoryAsync(executable.Start, 64, MemoryReadMethod.Kernel);
+        var disassembly = new DisassemblyService().DisassembleArm64(code.Data, executable.Start);
+        Assert.NotEmpty(disassembly);
+
+        var breakpoint = await session.SetBreakpointAsync(executable.Start, BreakpointType.Execute, 4, false);
+        Assert.Contains((await session.ListBreakpointsAsync()), value => value.Id == breakpoint.Id);
+        await session.ClearBreakpointAsync(breakpoint.Id);
+        Assert.DoesNotContain((await session.ListBreakpointsAsync()), value => value.Id == breakpoint.Id);
+    }
+
+    [Fact]
+    public async Task Breakpoint_hit_remains_debuggable_and_can_step_and_continue_when_explicitly_enabled()
+    {
+        if (Environment.GetEnvironmentVariable("AKDBG_BREAKPOINT_SMOKE") != "1") return;
+        var bridge = Environment.GetEnvironmentVariable("AKDBG_BRIDGE_PATH")
+            ?? throw new InvalidOperationException("AKDBG_BRIDGE_PATH is required for device breakpoint testing");
+        var pid = int.Parse(Environment.GetEnvironmentVariable("AKDBG_TARGET_PID")
+            ?? throw new InvalidOperationException("AKDBG_TARGET_PID is required"));
+        var address = ParseAddress("AKDBG_TARGET_ADDRESS");
+        var counterAddress = ParseAddress("AKDBG_TARGET_COUNTER");
+
+        await using var session = await DebugSession.CreateAsync(bridge);
+        var hits = Channel.CreateUnbounded<BreakpointHit>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false,
+        });
+        session.BreakpointHit += hit => hits.Writer.TryWrite(hit);
+
+        var device = (await session.ListDevicesAsync()).Single(value => value.State == DeviceState.Device);
+        await session.ConnectAsync(device.Serial);
+        var target = (await session.ListProcessesAsync(false)).Single(value => value.Pid == pid);
+        await session.OpenProcessAsync(target.Pid, target.StartTimeTicks);
+
+        var breakpoint = await session.SetBreakpointAsync(address, BreakpointType.Execute, 4, false);
+        var first = await ReadHitAsync(hits.Reader, breakpoint.Id, TimeSpan.FromSeconds(5));
+        Assert.True(first.IsStopped);
+        Assert.Equal(address, first.Pc);
+
+        var stoppedCounter = await session.ReadMemoryAsync(counterAddress, sizeof(ulong), MemoryReadMethod.ProcessVmRead);
+        Assert.Equal((uint)sizeof(ulong), stoppedCounter.BytesRead);
+        var stoppedCode = await session.ReadMemoryAsync(address, 4, MemoryReadMethod.Kernel);
+        Assert.Equal(4u, stoppedCode.BytesRead);
+
+        await session.ClearBreakpointAsync(breakpoint.Id);
+        Assert.DoesNotContain((await session.ListBreakpointsAsync()), value => value.Id == breakpoint.Id);
+        await Task.Delay(160);
+        var stillStoppedCounter = await session.ReadMemoryAsync(
+            counterAddress, sizeof(ulong), MemoryReadMethod.ProcessVmRead);
+        Assert.Equal(stoppedCounter.Data, stillStoppedCounter.Data);
+
+        await session.ResumeBreakpointAsync(breakpoint.Id, first.Tid, BreakpointResumeAction.Continue);
+        await Task.Delay(160);
+        var runningCounter = await session.ReadMemoryAsync(counterAddress, sizeof(ulong), MemoryReadMethod.ProcessVmRead);
+        Assert.Equal((uint)sizeof(ulong), runningCounter.BytesRead);
+        Assert.True(BitConverter.ToUInt64(runningCounter.Data) > BitConverter.ToUInt64(stoppedCounter.Data));
+
+        var steppingBreakpoint = await session.SetBreakpointAsync(address, BreakpointType.Execute, 4, false);
+        var second = await ReadHitAsync(hits.Reader, steppingBreakpoint.Id, TimeSpan.FromSeconds(5));
+        Assert.True(second.IsStopped);
+        Assert.True(second.Sequence > first.Sequence);
+
+        await session.ResumeBreakpointAsync(steppingBreakpoint.Id, second.Tid, BreakpointResumeAction.SingleStep);
+        var stepped = await ReadHitAsync(hits.Reader, steppingBreakpoint.Id, TimeSpan.FromSeconds(5));
+        Assert.True(stepped.IsStopped);
+        Assert.True(stepped.EventFlags.HasFlag(BreakpointEventFlags.SingleStep));
+        Assert.NotEqual(second.Pc, stepped.Pc);
+
+        await session.ClearBreakpointAsync(steppingBreakpoint.Id);
+        await Task.Delay(120);
+        var stillSteppedCounter = await session.ReadMemoryAsync(counterAddress, sizeof(ulong), MemoryReadMethod.ProcessVmRead);
+        await Task.Delay(120);
+        var unchangedSteppedCounter = await session.ReadMemoryAsync(counterAddress, sizeof(ulong), MemoryReadMethod.ProcessVmRead);
+        Assert.Equal(stillSteppedCounter.Data, unchangedSteppedCounter.Data);
+        await session.ResumeBreakpointAsync(steppingBreakpoint.Id, stepped.Tid, BreakpointResumeAction.SingleStep);
+        var removedStep = await ReadHitAsync(hits.Reader, steppingBreakpoint.Id, TimeSpan.FromSeconds(5));
+        Assert.True(removedStep.IsStopped);
+        Assert.True(removedStep.EventFlags.HasFlag(BreakpointEventFlags.SingleStep));
+        Assert.True(removedStep.EventFlags.HasFlag(BreakpointEventFlags.BreakpointDisabled));
+        Assert.NotEqual(stepped.Pc, removedStep.Pc);
+        await session.ResumeBreakpointAsync(steppingBreakpoint.Id, removedStep.Tid, BreakpointResumeAction.Continue);
+    }
+
+    [Fact]
+    public async Task Exec_watch_stops_before_user_code_and_remains_debuggable_when_explicitly_enabled()
+    {
+        if (Environment.GetEnvironmentVariable("AKDBG_EARLY_ATTACH_SMOKE") != "1") return;
+        var bridge = Environment.GetEnvironmentVariable("AKDBG_BRIDGE_PATH")
+            ?? throw new InvalidOperationException("AKDBG_BRIDGE_PATH is required for device early-attach testing");
+
+        await using var session = await DebugSession.CreateAsync(bridge);
+        var hits = Channel.CreateUnbounded<BreakpointHit>();
+        session.BreakpointHit += hit => hits.Writer.TryWrite(hit);
+        var device = (await session.ListDevicesAsync()).Single(value => value.State == DeviceState.Device);
+        await session.ConnectAsync(device.Serial);
+
+        var rule = await session.AddWatchAsync(
+            EarlyAttachWatchType.NativeExec, uint.MaxValue, 1_000, "true");
+        Assert.Contains(await session.ListWatchesAsync(), value => value.Id == rule.Id);
+
+        using var target = new System.Diagnostics.Process
+        {
+            StartInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "adb",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            },
+        };
+        target.StartInfo.ArgumentList.Add("-s");
+        target.StartInfo.ArgumentList.Add(device.Serial);
+        target.StartInfo.ArgumentList.Add("shell");
+        target.StartInfo.ArgumentList.Add("/system/bin/true");
+        Assert.True(target.Start());
+
+        var hit = await ReadHitAsync(hits.Reader, rule.Id, TimeSpan.FromSeconds(8));
+        Assert.True(hit.IsStopped);
+        Assert.True(hit.IsEarlyStop);
+        Assert.Equal(EarlyStopReason.NativeExec, hit.StopReason);
+        Assert.True(hit.ProcessStartTimeTicks > 0);
+
+        // The timeout is only a deadline for matching. Once matched, the task
+        // must remain stopped until an explicit resume even after that deadline.
+        await Task.Delay(1_250);
+        Assert.False(target.HasExited);
+
+        var process = (await session.ListProcessesAsync(false)).Single(value =>
+            value.Pid == hit.Pid && value.StartTimeTicks == hit.ProcessStartTimeTicks);
+        await session.OpenProcessAsync(process.Pid, process.StartTimeTicks);
+        Assert.NotEmpty(await session.ListMemoryRegionsAsync());
+        await session.ResumeBreakpointAsync(rule.Id, hit.Tid, BreakpointResumeAction.Continue);
+        await target.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, target.ExitCode);
+        await session.ClearWatchAsync(rule.Id);
+        Assert.DoesNotContain(await session.ListWatchesAsync(), value => value.Id == rule.Id);
+    }
+
+    private static ulong ParseAddress(string variable)
+    {
+        var text = Environment.GetEnvironmentVariable(variable)
+            ?? throw new InvalidOperationException($"{variable} is required");
+        return Convert.ToUInt64(text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text, 16);
+    }
+
+    private static async Task<BreakpointHit> ReadHitAsync(
+        ChannelReader<BreakpointHit> reader,
+        uint logicalId,
+        TimeSpan timeout)
+    {
+        using var cancellation = new CancellationTokenSource(timeout);
+        while (await reader.WaitToReadAsync(cancellation.Token))
+            while (reader.TryRead(out var hit))
+                if (hit.LogicalId == logicalId)
+                    return hit;
+        throw new TimeoutException("The hardware breakpoint was not hit");
+    }
+}

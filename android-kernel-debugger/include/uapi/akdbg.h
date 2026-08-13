@@ -6,10 +6,28 @@
 #include <linux/types.h>
 
 #define AKDBG_PROTOCOL_MAGIC ((__u64)0x4b444247deadbeefULL)
-#define AKDBG_ABI_VERSION 1
+#define AKDBG_ABI_VERSION 5
 #define AKDBG_IOC_MAGIC 0xDB
 #define AKDBG_MAX_READ (256U * 1024U)
 #define AKDBG_COMM_LEN 16
+#define AKDBG_GP_REG_COUNT 31
+#define AKDBG_EVENT_REGS_GP 0x1U
+#define AKDBG_EVENT_STOPPED (1U << 0)
+#define AKDBG_EVENT_BREAKPOINT_DISABLED (1U << 1)
+#define AKDBG_EVENT_SINGLE_STEP (1U << 2)
+#define AKDBG_EVENT_EARLY_STOP (1U << 3)
+#define AKDBG_EVENT_AUTO_RESUMED (1U << 4)
+#define AKDBG_EVENT_WATCH_EXPIRED (1U << 5)
+
+#define AKDBG_FEATURE_MEMORY (1U << 0)
+#define AKDBG_FEATURE_PROCESS_INFO (1U << 1)
+#define AKDBG_FEATURE_HW_BREAKPOINT (1U << 2)
+#define AKDBG_FEATURE_REGISTER_SNAPSHOT (1U << 3)
+#define AKDBG_FEATURE_EXECUTION_CONTROL (1U << 4)
+#define AKDBG_FEATURE_EARLY_ATTACH (1U << 5)
+
+#define AKDBG_CLEAR_PRESERVE_STOPPED (1U << 0)
+#define AKDBG_CLEAR_STOP_RETAINED (1U << 1)
 
 enum akdbg_command {
 	AKDBG_CMD_GET_VERSION = 1,
@@ -18,6 +36,31 @@ enum akdbg_command {
 	AKDBG_CMD_QUERY_ADDRESS = 4,
 	AKDBG_CMD_SET_BREAKPOINT = 5,
 	AKDBG_CMD_CLEAR_BREAKPOINT = 6,
+	AKDBG_CMD_RESUME_BREAKPOINT = 7,
+	AKDBG_CMD_ADD_WATCH = 8,
+	AKDBG_CMD_CLEAR_WATCH = 9,
+};
+
+enum akdbg_watch_type {
+	AKDBG_WATCH_EXEC = 1,
+	AKDBG_WATCH_PROCESS_NAME = 2,
+	AKDBG_WATCH_LIBRARY = 3,
+};
+
+enum akdbg_stop_reason {
+	AKDBG_STOP_EXEC = 1,
+	AKDBG_STOP_PROCESS_NAME = 2,
+	AKDBG_STOP_LIBRARY = 3,
+};
+
+#define AKDBG_WATCH_PATTERN_LEN 128
+#define AKDBG_WATCH_UID_ANY ((__u32)~0U)
+#define AKDBG_WATCH_TIMEOUT_MIN_MS 1000U
+#define AKDBG_WATCH_TIMEOUT_MAX_MS 300000U
+
+enum akdbg_resume_action {
+	AKDBG_RESUME_CONTINUE = 1,
+	AKDBG_RESUME_SINGLE_STEP = 2,
 };
 
 enum akdbg_breakpoint_type {
@@ -88,6 +131,27 @@ struct akdbg_breakpoint_request {
 struct akdbg_breakpoint_clear {
 	struct akdbg_header hdr;
 	__u32 handle;
+	__u32 flags; /* in: PRESERVE_STOPPED; out: STOP_RETAINED */
+};
+
+struct akdbg_breakpoint_resume {
+	struct akdbg_header hdr;
+	__u32 handle;
+	__u32 action;
+};
+
+struct akdbg_watch_request {
+	struct akdbg_header hdr;
+	__u32 type;
+	__u32 uid;
+	__u32 timeout_ms;
+	__u32 handle;
+	char pattern[AKDBG_WATCH_PATTERN_LEN];
+};
+
+struct akdbg_watch_clear {
+	struct akdbg_header hdr;
+	__u32 handle;
 	__u32 reserved;
 };
 
@@ -101,6 +165,12 @@ struct akdbg_event {
 	__s32 tid;
 	__u32 handle;
 	__u32 type;
+	__u32 reg_flags;
+	__u32 event_flags;
+	__u32 rule_handle;
+	__u32 stop_reason;
+	__u64 regs[AKDBG_GP_REG_COUNT];
+	__u64 pstate;
 };
 
 #define AKDBG_IOC_VERSION _IOWR(AKDBG_IOC_MAGIC, 0x01, struct akdbg_version)
@@ -109,5 +179,8 @@ struct akdbg_event {
 #define AKDBG_IOC_QUERY_ADDRESS _IOWR(AKDBG_IOC_MAGIC, 0x04, struct akdbg_address_info)
 #define AKDBG_IOC_SET_BREAKPOINT _IOWR(AKDBG_IOC_MAGIC, 0x05, struct akdbg_breakpoint_request)
 #define AKDBG_IOC_CLEAR_BREAKPOINT _IOWR(AKDBG_IOC_MAGIC, 0x06, struct akdbg_breakpoint_clear)
+#define AKDBG_IOC_RESUME_BREAKPOINT _IOWR(AKDBG_IOC_MAGIC, 0x07, struct akdbg_breakpoint_resume)
+#define AKDBG_IOC_ADD_WATCH _IOWR(AKDBG_IOC_MAGIC, 0x08, struct akdbg_watch_request)
+#define AKDBG_IOC_CLEAR_WATCH _IOWR(AKDBG_IOC_MAGIC, 0x09, struct akdbg_watch_clear)
 
 #endif

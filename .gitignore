@@ -4,4 +4,4 @@ __pycache__/
 *.ko
 *.txt
 kernel-headers/
-
+KernelDBG-PC-Client/

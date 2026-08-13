@@ -34,7 +34,12 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case AKDBG_IOC_VERSION: {
 		AKDBG_COPY_IN(struct akdbg_version, req, uptr, AKDBG_CMD_GET_VERSION);
 		req.kernel_abi = AKDBG_ABI_VERSION;
-		req.feature_flags = 0x7; /* memory, process metadata, hw breakpoints */
+		req.feature_flags = AKDBG_FEATURE_MEMORY |
+			AKDBG_FEATURE_PROCESS_INFO |
+			AKDBG_FEATURE_HW_BREAKPOINT |
+			AKDBG_FEATURE_REGISTER_SNAPSHOT |
+			AKDBG_FEATURE_EXECUTION_CONTROL |
+			AKDBG_FEATURE_EARLY_ATTACH;
 		ret = 0;
 		if (copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
 		return ret;
@@ -59,13 +64,46 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 	case AKDBG_IOC_SET_BREAKPOINT: {
 		AKDBG_COPY_IN(struct akdbg_breakpoint_request, req, uptr, AKDBG_CMD_SET_BREAKPOINT);
-		ret = akdbg_set_breakpoint(&req);
-		if (!ret && copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
+		ret = akdbg_set_breakpoint(file, &req);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req))) {
+			int clear_ret;
+			u32 clear_flags = 0;
+
+			clear_ret = akdbg_clear_breakpoint(file, req.handle,
+						   &clear_flags);
+			if (clear_ret)
+				pr_warn("akdbg: failed to roll back breakpoint %u: %d\n",
+					req.handle, clear_ret);
+			ret = -EFAULT;
+		}
 		return ret;
 	}
 	case AKDBG_IOC_CLEAR_BREAKPOINT: {
 		AKDBG_COPY_IN(struct akdbg_breakpoint_clear, req, uptr, AKDBG_CMD_CLEAR_BREAKPOINT);
-		return akdbg_clear_breakpoint(req.handle);
+		ret = akdbg_clear_breakpoint(file, req.handle, &req.flags);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req)))
+			ret = -EFAULT;
+		return ret;
+	}
+	case AKDBG_IOC_RESUME_BREAKPOINT: {
+		AKDBG_COPY_IN(struct akdbg_breakpoint_resume, req, uptr,
+			      AKDBG_CMD_RESUME_BREAKPOINT);
+		return akdbg_resume_breakpoint(file, req.handle, req.action);
+	}
+	case AKDBG_IOC_ADD_WATCH: {
+		AKDBG_COPY_IN(struct akdbg_watch_request, req, uptr,
+			      AKDBG_CMD_ADD_WATCH);
+		ret = akdbg_add_watch(file, &req);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req))) {
+			akdbg_clear_watch(file, req.handle);
+			ret = -EFAULT;
+		}
+		return ret;
+	}
+	case AKDBG_IOC_CLEAR_WATCH: {
+		AKDBG_COPY_IN(struct akdbg_watch_clear, req, uptr,
+			      AKDBG_CMD_CLEAR_WATCH);
+		return akdbg_clear_watch(file, req.handle);
 	}
 	default:
 		return -ENOTTY;
