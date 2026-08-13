@@ -50,6 +50,7 @@ captures/
 *.aab
 *.keystore
 *.jks
+test-jni/
 
 # ============================================================
 # .NET / Avalonia
