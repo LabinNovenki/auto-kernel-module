@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/bug.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/pid.h>
 #include <linux/ptrace.h>
+#include <linux/rcupdate.h>
 #include <linux/rculist.h>
 #include <linux/sched/jobctl.h>
 #include <linux/sched/signal.h>
@@ -77,8 +80,11 @@ static struct task_struct *akdbg_bp_get_task(pid_t tid)
 
 static void akdbg_slot_put(struct akdbg_breakpoint *slot)
 {
-	if (refcount_dec_and_test(&slot->refs))
+	if (refcount_dec_and_test(&slot->refs)) {
+		if (slot->task)
+			put_task_struct(slot->task);
 		kfree(slot);
+	}
 }
 
 static void akdbg_capture_event(struct akdbg_breakpoint *slot,
@@ -221,12 +227,12 @@ static void akdbg_wait_and_resume(struct akdbg_breakpoint *slot)
 				poll_jiffies = min(poll_jiffies,
 						   deadline - jiffies);
 			}
-			wait_ret = wait_event_killable_timeout(slot->resume_wait,
+			wait_ret = wait_event_timeout(slot->resume_wait,
 				atomic_read(&slot->detached) ||
 				atomic_read(&slot->state) != AKDBG_BP_STOPPED ||
 				akdbg_external_debugger_stop_pending(current),
 				max_t(unsigned long, poll_jiffies, 1));
-			if (atomic_read(&slot->detached) || wait_ret < 0)
+			if (atomic_read(&slot->detached))
 				return;
 			if (akdbg_try_external_debugger_handoff(slot))
 				return;
@@ -239,14 +245,25 @@ static void akdbg_wait_and_resume(struct akdbg_breakpoint *slot)
 			}
 		}
 	} else if (slot->timeout_ms) {
-		wait_ret = wait_event_killable_timeout(slot->resume_wait,
-			atomic_read(&slot->detached) ||
-			atomic_read(&slot->state) != AKDBG_BP_STOPPED,
-			msecs_to_jiffies(slot->timeout_ms));
+		deadline = jiffies + msecs_to_jiffies(slot->timeout_ms);
+		do {
+			unsigned long remaining;
+
+			if (time_after_eq(jiffies, deadline)) {
+				wait_ret = 0;
+				break;
+			}
+			remaining = deadline - jiffies;
+			wait_ret = wait_event_timeout(slot->resume_wait,
+				atomic_read(&slot->detached) ||
+				atomic_read(&slot->state) != AKDBG_BP_STOPPED,
+				remaining);
+		} while (wait_ret < 0);
 	} else {
-		wait_ret = wait_event_killable(slot->resume_wait,
+		wait_event(slot->resume_wait,
 			atomic_read(&slot->detached) ||
 			atomic_read(&slot->state) != AKDBG_BP_STOPPED);
+		wait_ret = 1;
 	}
 	if (atomic_read(&slot->detached))
 		return;
@@ -270,9 +287,6 @@ static void akdbg_wait_and_resume(struct akdbg_breakpoint *slot)
 			return;
 		}
 	}
-	if (wait_ret < 0)
-		return;
-
 	mutex_lock(&slot->control_lock);
 	if (atomic_read(&slot->detached) ||
 	    atomic_read(&slot->state) != AKDBG_BP_RESUMING) {
@@ -409,6 +423,8 @@ struct akdbg_breakpoint *akdbg_prepare_watch_stop(struct file *owner,
 	slot->stop_reason = stop_reason;
 	slot->timeout_ms = timeout_ms;
 	slot->watch_flags = watch_flags;
+	slot->task = current;
+	get_task_struct(slot->task);
 	atomic_set(&slot->state, AKDBG_BP_STOPPED);
 	atomic_set(&slot->detached, 0);
 	atomic_set(&slot->removed, 1);
@@ -480,7 +496,7 @@ static int akdbg_single_step_hit(struct pt_regs *regs, unsigned long esr)
 	(void)esr;
 	rcu_read_lock();
 	list_for_each_entry_rcu(slot, &breakpoints, node) {
-		if (slot->tid != task_pid_nr(current) ||
+		if (slot->task != current ||
 		    atomic_cmpxchg(&slot->step_active, 1, 0) != 1)
 			continue;
 		if (!refcount_inc_not_zero(&slot->refs))
@@ -551,6 +567,8 @@ int akdbg_set_breakpoint(struct file *owner,
 	slot->owner = owner;
 	slot->handle = atomic_inc_return(&next_handle);
 	slot->tid = task_pid_nr(task);
+	slot->task = task;
+	get_task_struct(slot->task);
 	slot->type = req->type;
 	slot->address = req->address;
 	atomic_set(&slot->state, AKDBG_BP_ARMED);
@@ -761,4 +779,131 @@ void akdbg_clear_all_breakpoints(void)
 				slot->handle);
 	}
 	mutex_unlock(&breakpoints_lock);
+}
+
+/* ---------------------------------------------------------------------------
+ * resume_with_regs: resume a STOPPED breakpoint and atomically overwrite
+ * selected registers before the thread returns to userspace.
+ *
+ * A task_work callback (akdbg_reg_patch_run) is queued on the target thread
+ * with TWA_RESUME *before* the resume_wait is signalled.  task_work runs at
+ * the kernel-to-user boundary, which is exactly where we need to patch
+ * pt_regs.  The ordering guarantee: task_work_add() happens while holding
+ * control_lock; the thread cannot observe AKDBG_BP_RESUMING until after both
+ * task_work_add and the state flip, so the patch is always installed first.
+ * ---------------------------------------------------------------------------
+ */
+struct akdbg_reg_patch {
+	struct callback_head work;
+	u64 reg_mask;
+	u32 pc_mask;
+	u32 pstate_mask;
+	u64 regs[AKDBG_RESUME_REGS_GP_COUNT];
+	u64 pc;
+	u64 sp;
+	u64 pstate;
+};
+
+static void akdbg_reg_patch_run(struct callback_head *cb)
+{
+	struct akdbg_reg_patch *p = container_of(cb, struct akdbg_reg_patch, work);
+	struct pt_regs *regs = task_pt_regs(current);
+	int i;
+
+	pr_info("akdbg: reg_patch_run pid=%d pc_mask=%u new_pc=0x%llx\n",
+		current->pid, p->pc_mask, (unsigned long long)p->pc);
+
+	if (regs) {
+		for (i = 0; i < AKDBG_RESUME_REGS_GP_COUNT; i++) {
+			if (p->reg_mask & (1ULL << i))
+				regs->regs[i] = p->regs[i];
+		}
+		if (p->pc_mask & 1U)
+			instruction_pointer_set(regs, p->pc);
+		if (p->pc_mask & 2U)
+			regs->sp = p->sp;
+		if (p->pstate_mask & 1U)
+			regs->pstate = (regs->pstate & ~0xf0000000ULL) |
+				(p->pstate & 0xf0000000ULL);
+		pr_info("akdbg: reg_patch_run done, pc now=0x%llx\n",
+			(unsigned long long)regs->pc);
+	}
+	kfree(p);
+}
+
+int akdbg_resume_with_regs(struct file *owner,
+			    struct akdbg_resume_with_regs *req)
+{
+	struct akdbg_breakpoint *slot;
+	struct akdbg_reg_patch *patch;
+	struct task_struct *target;
+	int ret = -ENOENT;
+
+	if (req->action != AKDBG_RESUME_CONTINUE &&
+	    req->action != AKDBG_RESUME_SINGLE_STEP)
+		return -EINVAL;
+	if (req->reg_mask & ~((1ULL << AKDBG_RESUME_REGS_GP_COUNT) - 1) ||
+	    req->pc_mask & ~3U || req->pstate_mask & ~1U)
+		return -EINVAL;
+
+	patch = kzalloc(sizeof(*patch), GFP_KERNEL);
+	if (!patch)
+		return -ENOMEM;
+
+	patch->reg_mask = req->reg_mask;
+	patch->pc_mask = req->pc_mask;
+	patch->pstate_mask = req->pstate_mask;
+	BUILD_BUG_ON(sizeof(patch->regs) != sizeof(req->regs));
+	memcpy(patch->regs, req->regs, sizeof(patch->regs));
+	patch->pc = req->pc;
+	patch->sp = req->sp;
+	patch->pstate = req->pstate;
+	patch->work.func = akdbg_reg_patch_run;
+
+	mutex_lock(&breakpoints_lock);
+	list_for_each_entry(slot, &breakpoints, node) {
+		target = NULL;
+		if (slot->handle != req->handle)
+			continue;
+		if (slot->owner != owner) {
+			ret = -EPERM;
+			break;
+		}
+		mutex_lock(&slot->control_lock);
+		if (atomic_read(&slot->detached)) {
+			ret = -ENOENT;
+			goto unlock_slot;
+		}
+		if (atomic_read(&slot->state) != AKDBG_BP_STOPPED) {
+			ret = -EALREADY;
+			goto unlock_slot;
+		}
+
+		target = slot->task;
+		if (!target || !pid_alive(target)) {
+			ret = -ESRCH;
+			goto unlock_slot;
+		}
+		get_task_struct(target);
+
+		/* Queue register patch on the exact task that owns this stop. */
+		ret = akdbg_task_work_add(target, &patch->work, TWA_RESUME);
+		pr_info("akdbg: resume_with_regs tw_add=%d pid=%d pc=0x%llx\n",
+			ret, target->pid, (unsigned long long)patch->pc);
+		put_task_struct(target);
+
+		if (ret == 0) {
+			patch = NULL; /* owned by task_work now */
+			atomic_set(&slot->resume_action, (int)req->action);
+			atomic_set(&slot->state, AKDBG_BP_RESUMING);
+			wake_up_all(&slot->resume_wait);
+		}
+
+unlock_slot:
+		mutex_unlock(&slot->control_lock);
+		break;
+	}
+	mutex_unlock(&breakpoints_lock);
+	kfree(patch); /* NULL if handed to task_work */
+	return ret;
 }

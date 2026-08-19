@@ -40,7 +40,9 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			AKDBG_FEATURE_REGISTER_SNAPSHOT |
 			AKDBG_FEATURE_EXECUTION_CONTROL |
 			AKDBG_FEATURE_EARLY_ATTACH |
-			AKDBG_FEATURE_EXTERNAL_DEBUGGER_HANDOFF;
+			AKDBG_FEATURE_EXTERNAL_DEBUGGER_HANDOFF |
+			AKDBG_FEATURE_MEMORY_WRITE |
+			AKDBG_FEATURE_INJECT;
 		ret = 0;
 		if (copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
 		return ret;
@@ -70,8 +72,7 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			int clear_ret;
 			u32 clear_flags = 0;
 
-			clear_ret = akdbg_clear_breakpoint(file, req.handle,
-						   &clear_flags);
+			clear_ret = akdbg_clear_breakpoint(file, req.handle, &clear_flags);
 			if (clear_ret)
 				pr_warn("akdbg: failed to roll back breakpoint %u: %d\n",
 					req.handle, clear_ret);
@@ -105,6 +106,28 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		AKDBG_COPY_IN(struct akdbg_watch_clear, req, uptr,
 			      AKDBG_CMD_CLEAR_WATCH);
 		return akdbg_clear_watch(file, req.handle);
+	}
+	case AKDBG_IOC_WRITE_MEMORY: {
+		AKDBG_COPY_IN(struct akdbg_write_memory, req, uptr, AKDBG_CMD_WRITE_MEMORY);
+		ret = akdbg_write_memory(&req);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
+		return ret;
+	}
+	case AKDBG_IOC_MMAP_INJECT: {
+		AKDBG_COPY_IN(struct akdbg_mmap_inject, req, uptr, AKDBG_CMD_MMAP_INJECT);
+		ret = akdbg_mmap_inject(&req);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
+		return ret;
+	}
+	case AKDBG_IOC_RESUME_WITH_REGS: {
+		AKDBG_COPY_IN(struct akdbg_resume_with_regs, req, uptr, AKDBG_CMD_RESUME_WITH_REGS);
+		return akdbg_resume_with_regs(file, &req);
+	}
+	case AKDBG_IOC_INJECT_FD: {
+		AKDBG_COPY_IN(struct akdbg_inject_fd, req, uptr, AKDBG_CMD_INJECT_FD);
+		ret = akdbg_inject_fd(&req);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
+		return ret;
 	}
 	default:
 		return -ENOTTY;

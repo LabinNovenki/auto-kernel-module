@@ -10,12 +10,18 @@
 
 static_assert(sizeof(void*) == 8, "AKDBG bridge is an ARM64-only binary");
 static_assert(sizeof(unsigned long) == 8, "AKDBG ioctl ABI requires a 64-bit userspace");
-static_assert(AKDBG_ABI_VERSION == 6);
+static_assert(AKDBG_ABI_VERSION == 8);
 static_assert(AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER == (1U << 0));
 static_assert(AKDBG_EVENT_EXTERNAL_DEBUGGER_HANDOFF == (1U << 6));
+
+/* Size checks */
 static_assert(sizeof(akdbg_header) == 16);
 static_assert(sizeof(akdbg_version) == 24);
 static_assert(sizeof(akdbg_read_memory) == 48);
+static_assert(sizeof(akdbg_write_memory) == 48);
+static_assert(sizeof(akdbg_mmap_inject) == 48);
+static_assert(sizeof(akdbg_inject_fd) == 280);
+static_assert(sizeof(akdbg_resume_with_regs) == 312);
 static_assert(sizeof(akdbg_process_info) == 120);
 static_assert(sizeof(akdbg_address_info) == 56);
 static_assert(sizeof(akdbg_breakpoint_request) == 40);
@@ -24,8 +30,22 @@ static_assert(sizeof(akdbg_breakpoint_resume) == 24);
 static_assert(sizeof(akdbg_watch_request) == 168);
 static_assert(sizeof(akdbg_watch_clear) == 24);
 static_assert(sizeof(akdbg_event) == 328);
+
+/* Offset checks */
 static_assert(offsetof(akdbg_read_memory, user_buffer) == 32);
 static_assert(offsetof(akdbg_read_memory, bytes_read) == 44);
+static_assert(offsetof(akdbg_write_memory, user_buffer) == 32);
+static_assert(offsetof(akdbg_write_memory, bytes_written) == 44);
+static_assert(offsetof(akdbg_mmap_inject, hint_address) == 24);
+static_assert(offsetof(akdbg_mmap_inject, result_address) == 40);
+static_assert(offsetof(akdbg_inject_fd, result_fd) == 20);
+static_assert(offsetof(akdbg_inject_fd, src_path) == 24);
+static_assert(offsetof(akdbg_resume_with_regs, reg_mask) == 24);
+static_assert(offsetof(akdbg_resume_with_regs, pstate_mask) == 36);
+static_assert(offsetof(akdbg_resume_with_regs, regs) == 40);
+static_assert(offsetof(akdbg_resume_with_regs, pc) == 288);
+static_assert(offsetof(akdbg_resume_with_regs, sp) == 296);
+static_assert(offsetof(akdbg_resume_with_regs, pstate) == 304);
 static_assert(offsetof(akdbg_process_info, mm_cookie) == 24);
 static_assert(offsetof(akdbg_process_info, pgd_phys) == 32);
 static_assert(offsetof(akdbg_process_info, comm) == 104);
@@ -39,6 +59,8 @@ static_assert(offsetof(akdbg_event, reg_flags) == 56);
 static_assert(offsetof(akdbg_event, rule_handle) == 64);
 static_assert(offsetof(akdbg_event, regs) == 72);
 static_assert(offsetof(akdbg_event, pstate) == 320);
+
+/* ioctl size checks */
 static_assert(_IOC_SIZE(AKDBG_IOC_VERSION) == sizeof(akdbg_version));
 static_assert(_IOC_SIZE(AKDBG_IOC_READ_MEMORY) == sizeof(akdbg_read_memory));
 static_assert(_IOC_SIZE(AKDBG_IOC_QUERY_PROCESS) == sizeof(akdbg_process_info));
@@ -48,6 +70,12 @@ static_assert(_IOC_SIZE(AKDBG_IOC_CLEAR_BREAKPOINT) == sizeof(akdbg_breakpoint_c
 static_assert(_IOC_SIZE(AKDBG_IOC_RESUME_BREAKPOINT) == sizeof(akdbg_breakpoint_resume));
 static_assert(_IOC_SIZE(AKDBG_IOC_ADD_WATCH) == sizeof(akdbg_watch_request));
 static_assert(_IOC_SIZE(AKDBG_IOC_CLEAR_WATCH) == sizeof(akdbg_watch_clear));
+static_assert(_IOC_SIZE(AKDBG_IOC_WRITE_MEMORY) == sizeof(akdbg_write_memory));
+static_assert(_IOC_SIZE(AKDBG_IOC_MMAP_INJECT) == sizeof(akdbg_mmap_inject));
+static_assert(_IOC_SIZE(AKDBG_IOC_RESUME_WITH_REGS) == sizeof(akdbg_resume_with_regs));
+static_assert(_IOC_SIZE(AKDBG_IOC_INJECT_FD) == sizeof(akdbg_inject_fd));
+
+/* ioctl value checks */
 static_assert(AKDBG_IOC_VERSION == 0xC018DB01UL);
 static_assert(AKDBG_IOC_READ_MEMORY == 0xC030DB02UL);
 static_assert(AKDBG_IOC_QUERY_PROCESS == 0xC078DB03UL);

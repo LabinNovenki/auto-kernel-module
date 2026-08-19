@@ -33,6 +33,7 @@ struct akdbg_breakpoint {
 	u32 stop_reason;
 	u32 timeout_ms;
 	u32 watch_flags;
+	struct task_struct *task;
 	atomic_t state;
 	atomic_t detached;
 	atomic_t removed;
@@ -47,12 +48,17 @@ struct akdbg_breakpoint {
 int akdbg_authorize_task(struct task_struct *task);
 long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int akdbg_read_memory(struct akdbg_read_memory *req);
+int akdbg_write_memory(struct akdbg_write_memory *req);
+int akdbg_mmap_inject(struct akdbg_mmap_inject *req);
+int akdbg_inject_fd(struct akdbg_inject_fd *req);
 int akdbg_query_process(struct akdbg_process_info *req);
 int akdbg_query_address(struct akdbg_address_info *req);
 int akdbg_set_breakpoint(struct file *owner,
 			 struct akdbg_breakpoint_request *req);
 int akdbg_clear_breakpoint(struct file *owner, u32 handle, u32 *flags);
 int akdbg_resume_breakpoint(struct file *owner, u32 handle, u32 action);
+int akdbg_resume_with_regs(struct file *owner,
+			    struct akdbg_resume_with_regs *req);
 struct akdbg_breakpoint *akdbg_prepare_watch_stop(struct file *owner,
 						 u32 rule_handle,
 						 u32 stop_reason,
@@ -81,6 +87,15 @@ void akdbg_user_enable_single_step(struct task_struct *task);
 void akdbg_user_disable_single_step(struct task_struct *task);
 void akdbg_register_user_step_hook(struct step_hook *hook);
 void akdbg_unregister_user_step_hook(struct step_hook *hook);
+int akdbg_alloc_fd(unsigned int start, unsigned int end, unsigned int flags);
+struct file *akdbg_filp_open(const char *path, int flags, umode_t mode);
+int akdbg_filp_close(struct file *filp);
+ssize_t akdbg_kernel_read(struct file *file, void *buf, size_t count,
+			   loff_t *pos);
+ssize_t akdbg_kernel_write(struct file *file, const void *buf, size_t count,
+			    loff_t *pos);
+struct file *akdbg_shmem_file_setup(const char *name, loff_t size,
+				     unsigned long flags);
 
 int akdbg_add_watch(struct file *owner, struct akdbg_watch_request *request);
 int akdbg_clear_watch(struct file *owner, u32 handle);

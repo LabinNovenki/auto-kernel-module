@@ -6,7 +6,7 @@
 #include <linux/types.h>
 
 #define AKDBG_PROTOCOL_MAGIC ((__u64)0x4b444247deadbeefULL)
-#define AKDBG_ABI_VERSION 6
+#define AKDBG_ABI_VERSION 8
 #define AKDBG_IOC_MAGIC 0xDB
 #define AKDBG_MAX_READ (256U * 1024U)
 #define AKDBG_COMM_LEN 16
@@ -27,6 +27,8 @@
 #define AKDBG_FEATURE_EXECUTION_CONTROL (1U << 4)
 #define AKDBG_FEATURE_EARLY_ATTACH (1U << 5)
 #define AKDBG_FEATURE_EXTERNAL_DEBUGGER_HANDOFF (1U << 6)
+#define AKDBG_FEATURE_MEMORY_WRITE (1U << 7)
+#define AKDBG_FEATURE_INJECT (1U << 8)
 
 #define AKDBG_CLEAR_PRESERVE_STOPPED (1U << 0)
 #define AKDBG_CLEAR_STOP_RETAINED (1U << 1)
@@ -43,6 +45,10 @@ enum akdbg_command {
 	AKDBG_CMD_RESUME_BREAKPOINT = 7,
 	AKDBG_CMD_ADD_WATCH = 8,
 	AKDBG_CMD_CLEAR_WATCH = 9,
+	AKDBG_CMD_WRITE_MEMORY = 10,
+	AKDBG_CMD_MMAP_INJECT = 11,
+	AKDBG_CMD_RESUME_WITH_REGS = 12,
+	AKDBG_CMD_INJECT_FD = 13,
 };
 
 enum akdbg_watch_type {
@@ -95,11 +101,78 @@ struct akdbg_read_memory {
 	__u32 bytes_read;
 };
 
+/* Write bytes from caller's user_buffer into target process address space. */
+struct akdbg_write_memory {
+	struct akdbg_header hdr;
+	__s32 pid;
+	__u32 reserved;
+	__u64 address;
+	__u64 user_buffer;  /* kernel reads from here */
+	__u32 length;
+	__u32 bytes_written;
+};
+
+/*
+ * Create an anonymous RWX mapping in the address space of process pid.
+ * hint_address is advisory (0 = kernel chooses).
+ * length is rounded up to PAGE_SIZE; max AKDBG_INJECT_MAX_MAP.
+ * result_address [out] holds the actual mapped address.
+ */
+#define AKDBG_INJECT_MAX_MAP (64U * 1024U)
+struct akdbg_mmap_inject {
+	struct akdbg_header hdr;
+	__s32 pid;
+	__u32 reserved;
+	__u64 hint_address;
+	__u32 length;
+	__u32 pad;
+	__u64 result_address;  /* [out] */
+};
+
+/*
+ * Open src_path with kernel (root) credentials, copy its contents into an
+ * anonymous shmem file, and install that file into the target process's fd
+ * table.  Returns the installed fd number in result_fd.
+ *
+ * This completely bypasses DAC / SELinux restrictions on the target process:
+ * the kernel opens the file, the target process only receives an already-open
+ * anonymous file descriptor — no path-based permission check occurs.
+ *
+ * src_path must be a NUL-terminated absolute path (max AKDBG_INJECT_PATH_MAX).
+ */
+#define AKDBG_INJECT_PATH_MAX 256
+struct akdbg_inject_fd {
+	struct akdbg_header hdr;
+	__s32 pid;
+	__s32 result_fd;        /* [out] fd number installed in target process */
+	char  src_path[AKDBG_INJECT_PATH_MAX];
+};
+
+/*
+ * Resume a stopped breakpoint AND overwrite selected user registers before
+ * the thread returns to userspace.
+ * reg_mask bit i: overwrite regs[i].
+ * pc_mask  bit 0: overwrite PC; bit 1: overwrite SP.
+ */
+#define AKDBG_RESUME_REGS_GP_COUNT 31
+struct akdbg_resume_with_regs {
+	struct akdbg_header hdr;
+	__u32 handle;
+	__u32 action;
+	__u64 reg_mask;
+	__u32 pc_mask;
+	__u32 pstate_mask; /* bit 0: overwrite NZCV in PSTATE */
+	__u64 regs[AKDBG_RESUME_REGS_GP_COUNT];
+	__u64 pc;
+	__u64 sp;
+	__u64 pstate;
+};
+
 struct akdbg_process_info {
 	struct akdbg_header hdr;
 	__s32 pid;
 	__s32 tgid;
-	__u64 mm_cookie; /* opaque diagnostic identifier; never a kernel pointer */
+	__u64 mm_cookie;
 	__u64 pgd_phys;
 	__u64 start_code;
 	__u64 end_code;
@@ -135,7 +208,7 @@ struct akdbg_breakpoint_request {
 struct akdbg_breakpoint_clear {
 	struct akdbg_header hdr;
 	__u32 handle;
-	__u32 flags; /* in: PRESERVE_STOPPED; out: STOP_RETAINED */
+	__u32 flags;
 };
 
 struct akdbg_breakpoint_resume {
@@ -179,14 +252,18 @@ struct akdbg_event {
 	__u64 pstate;
 };
 
-#define AKDBG_IOC_VERSION _IOWR(AKDBG_IOC_MAGIC, 0x01, struct akdbg_version)
-#define AKDBG_IOC_READ_MEMORY _IOWR(AKDBG_IOC_MAGIC, 0x02, struct akdbg_read_memory)
-#define AKDBG_IOC_QUERY_PROCESS _IOWR(AKDBG_IOC_MAGIC, 0x03, struct akdbg_process_info)
-#define AKDBG_IOC_QUERY_ADDRESS _IOWR(AKDBG_IOC_MAGIC, 0x04, struct akdbg_address_info)
+#define AKDBG_IOC_VERSION        _IOWR(AKDBG_IOC_MAGIC, 0x01, struct akdbg_version)
+#define AKDBG_IOC_READ_MEMORY    _IOWR(AKDBG_IOC_MAGIC, 0x02, struct akdbg_read_memory)
+#define AKDBG_IOC_QUERY_PROCESS  _IOWR(AKDBG_IOC_MAGIC, 0x03, struct akdbg_process_info)
+#define AKDBG_IOC_QUERY_ADDRESS  _IOWR(AKDBG_IOC_MAGIC, 0x04, struct akdbg_address_info)
 #define AKDBG_IOC_SET_BREAKPOINT _IOWR(AKDBG_IOC_MAGIC, 0x05, struct akdbg_breakpoint_request)
 #define AKDBG_IOC_CLEAR_BREAKPOINT _IOWR(AKDBG_IOC_MAGIC, 0x06, struct akdbg_breakpoint_clear)
 #define AKDBG_IOC_RESUME_BREAKPOINT _IOWR(AKDBG_IOC_MAGIC, 0x07, struct akdbg_breakpoint_resume)
-#define AKDBG_IOC_ADD_WATCH _IOWR(AKDBG_IOC_MAGIC, 0x08, struct akdbg_watch_request)
-#define AKDBG_IOC_CLEAR_WATCH _IOWR(AKDBG_IOC_MAGIC, 0x09, struct akdbg_watch_clear)
+#define AKDBG_IOC_ADD_WATCH      _IOWR(AKDBG_IOC_MAGIC, 0x08, struct akdbg_watch_request)
+#define AKDBG_IOC_CLEAR_WATCH    _IOWR(AKDBG_IOC_MAGIC, 0x09, struct akdbg_watch_clear)
+#define AKDBG_IOC_WRITE_MEMORY   _IOWR(AKDBG_IOC_MAGIC, 0x0A, struct akdbg_write_memory)
+#define AKDBG_IOC_MMAP_INJECT    _IOWR(AKDBG_IOC_MAGIC, 0x0B, struct akdbg_mmap_inject)
+#define AKDBG_IOC_RESUME_WITH_REGS _IOWR(AKDBG_IOC_MAGIC, 0x0C, struct akdbg_resume_with_regs)
+#define AKDBG_IOC_INJECT_FD      _IOWR(AKDBG_IOC_MAGIC, 0x0D, struct akdbg_inject_fd)
 
 #endif

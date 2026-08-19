@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Input;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using KernelDBG.Avalonia.Client.Models;
 using KernelDBG.Avalonia.Client.ViewModels;
@@ -31,8 +32,37 @@ public partial class MainWindow : Window
         if (_initialized || DataContext is not MainViewModel viewModel) return;
         _initialized = true;
         viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        viewModel.TraceElfPathRequested += SelectTraceElfAsync;
+        viewModel.TraceOutputPathRequested += SelectTraceOutputAsync;
         UpdateSidebarColumns(viewModel.IsSidebarVisible);
         await viewModel.InitializeAsync();
+    }
+
+    private async Task<string?> SelectTraceElfAsync()
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "选择目标进程对应的 AArch64 ELF",
+            AllowMultiple = false,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("ELF 文件") { Patterns = ["*.so", "*.elf", "*.bin"] },
+                FilePickerFileTypes.All,
+            ],
+        });
+        return files.Count == 0 ? null : files[0].TryGetLocalPath();
+    }
+
+    private async Task<string?> SelectTraceOutputAsync()
+    {
+        var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = "保存 Trace 日志",
+            SuggestedFileName = "test_trace.log",
+            DefaultExtension = "log",
+            FileTypeChoices = [new FilePickerFileType("Trace 日志") { Patterns = ["*.log"] }],
+        });
+        return file?.TryGetLocalPath();
     }
 
     protected override void OnKeyDown(KeyEventArgs eventArgs)
@@ -126,6 +156,30 @@ public partial class MainWindow : Window
     {
         if (DataContext is MainViewModel viewModel && sender is MenuItem { DataContext: MemoryCell cell })
             viewModel.DisassembleMemoryCellCommand.Execute(cell);
+    }
+
+    private void CopyDisassemblyInstruction_OnClick(object? sender, RoutedEventArgs eventArgs)
+    {
+        if (DataContext is MainViewModel viewModel && sender is MenuItem { DataContext: DisassemblyLine line })
+            viewModel.CopyDisassemblyInstructionCommand.Execute(line);
+    }
+
+    private void CopyDisassemblyOperand_OnClick(object? sender, RoutedEventArgs eventArgs)
+    {
+        if (DataContext is MainViewModel viewModel && sender is MenuItem { DataContext: DisassemblyLine line })
+            viewModel.CopyDisassemblyOperandCommand.Execute(line);
+    }
+
+    private void CopyDisassemblyAddress_OnClick(object? sender, RoutedEventArgs eventArgs)
+    {
+        if (DataContext is MainViewModel viewModel && sender is MenuItem { DataContext: DisassemblyLine line })
+            viewModel.CopyDisassemblyAddressCommand.Execute(line);
+    }
+
+    private void CopyDisassemblyBytes_OnClick(object? sender, RoutedEventArgs eventArgs)
+    {
+        if (DataContext is MainViewModel viewModel && sender is MenuItem { DataContext: DisassemblyLine line })
+            viewModel.CopyDisassemblyBytesCommand.Execute(line);
     }
 
     private void CopyRegisterValue_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -231,6 +285,8 @@ public partial class MainWindow : Window
         eventArgs.Cancel = true;
         _closing = true;
         viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        viewModel.TraceElfPathRequested -= SelectTraceElfAsync;
+        viewModel.TraceOutputPathRequested -= SelectTraceOutputAsync;
         await viewModel.DisposeAsync();
         Dispatcher.UIThread.Post(Close);
     }

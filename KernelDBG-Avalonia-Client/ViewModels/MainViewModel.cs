@@ -6,6 +6,7 @@ using Avalonia.Input.Platform;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using KernelDBG.Avalonia.Client.Infrastructure.Adb;
 using KernelDBG.Avalonia.Client.Infrastructure.Protocol;
 using KernelDBG.Avalonia.Client.Models;
 using KernelDBG.Avalonia.Client.Services;
@@ -22,6 +23,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     private const string MemoryTab = "memory";
     private const string MemorySearchTab = "search";
     private const string BreakpointsTab = "breakpoints";
+    private const string InjectTab = "inject";
+    private const string TraceTab = "trace";
+    private const long TraceConfirmationThresholdBytes = 256L * 1024 * 1024;
     private const int MaximumPendingBreakpointHits = 512;
     private const int MaximumHitBatch = 64;
 
@@ -32,7 +36,15 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     private readonly ConcurrentQueue<BreakpointHit> _pendingHits = new();
     private readonly HashSet<uint> _removedBreakpointIds = [];
     private readonly HashSet<(uint RuleId, int Tid)> _handledEarlyStops = [];
+    private readonly object _traceHitLock = new();
     private DebugSession? _session;
+    private CancellationTokenSource? _traceCts;
+    private TaskCompletionSource<BreakpointHit>? _traceHitWaiter;
+    private readonly Dictionary<(uint LogicalId, int Tid), BreakpointHit> _tracePendingHits = [];
+    private uint? _traceExpectedLogicalId;
+    private int _traceExpectedTid;
+    private ulong? _traceExpectedAddress;
+    private int _traceTargetTid;
     private CancellationTokenSource? _processSearchDebounce;
     private CancellationTokenSource? _regionSearchDebounce;
     private CancellationTokenSource? _memorySearchCts;
@@ -59,6 +71,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public BulkObservableCollection<MemorySearchResult> MemorySearchResults { get; } = [];
     public BulkObservableCollection<MetadataItem> MetadataRows { get; } = [];
     public BulkObservableCollection<EarlyAttachRule> StartupRules { get; } = [];
+
+    public event Func<Task<string?>>? TraceElfPathRequested;
+    public event Func<Task<string?>>? TraceOutputPathRequested;
 
     public IReadOnlyList<int> MemoryLengths { get; } = [64, 256, 1024, 4096, 16384, 65536, 262144];
     public IReadOnlyList<MemoryDisplayUnitChoice> MemoryDisplayUnits { get; } =
@@ -141,6 +156,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [NotifyPropertyChangedFor(nameof(IsMemoryTab))]
     [NotifyPropertyChangedFor(nameof(IsMemorySearchTab))]
     [NotifyPropertyChangedFor(nameof(IsBreakpointsTab))]
+    [NotifyPropertyChangedFor(nameof(IsInjectTab))]
+    [NotifyPropertyChangedFor(nameof(IsTraceTab))]
     public partial string ActiveWorkspaceTab { get; set; } = MetadataTab;
 
     [ObservableProperty]
@@ -172,6 +189,18 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [NotifyPropertyChangedFor(nameof(IsBreakpointsTabClosed))]
     [NotifyPropertyChangedFor(nameof(HasOpenWorkspaceTabs))]
     public partial bool IsBreakpointsTabOpen { get; set; } = true;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsInjectTab))]
+    [NotifyPropertyChangedFor(nameof(IsInjectTabClosed))]
+    [NotifyPropertyChangedFor(nameof(HasOpenWorkspaceTabs))]
+    public partial bool IsInjectTabOpen { get; set; } = true;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTraceTab))]
+    [NotifyPropertyChangedFor(nameof(IsTraceTabClosed))]
+    [NotifyPropertyChangedFor(nameof(HasOpenWorkspaceTabs))]
+    public partial bool IsTraceTabOpen { get; set; } = true;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasBusyText))]
@@ -234,6 +263,27 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public partial bool StartupAllowExternalDebuggerHandoff { get; set; }
     [ObservableProperty] public partial string StartupWatchStatus { get; set; } = "尚未设置启动监听规则";
 
+    [ObservableProperty] public partial string InjectLibraryPath { get; set; } = "/data/local/tmp/test.so";
+    [ObservableProperty] public partial string InjectionStatus { get; set; } = "尚未注入动态库";
+    private LibraryInjectionResult? _pendingInjection;
+
+    [ObservableProperty] public partial string TraceElfPath { get; set; } = "";
+    [ObservableProperty] public partial string TraceOutputPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "test_trace.log");
+    [ObservableProperty] public partial string TraceDevicePath { get; set; } = "/data/local/tmp/test_trace.log";
+    [ObservableProperty] public partial string TraceStartAddress { get; set; } = "0x0000000000000000";
+    [ObservableProperty] public partial string TraceEndAddress { get; set; } = "0x0000000000000000";
+    [ObservableProperty] public partial string TraceLoadBias { get; set; } = "0x0000000000000000";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TraceEstimatedBytes))]
+    [NotifyPropertyChangedFor(nameof(TraceEstimateText))]
+    public partial long TraceMaximumInstructions { get; set; } = 1_000_000;
+    [ObservableProperty] public partial string TracePythonExecutable { get; set; } = "python";
+    [ObservableProperty] public partial ThreadInfo? SelectedTraceThread { get; set; }
+    [ObservableProperty] public partial bool IsTraceRunning { get; set; }
+    [ObservableProperty] public partial string TraceStatus { get; set; } = "等待配置 Trace";
+    [ObservableProperty] public partial long TraceInstructionCount { get; set; }
+    [ObservableProperty] public partial long TraceBytesWritten { get; set; }
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(FontScaleText))]
     public partial int FontScale { get; set; }
@@ -260,12 +310,18 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public bool IsMemoryTab => IsMemoryTabOpen && ActiveWorkspaceTab == MemoryTab;
     public bool IsMemorySearchTab => IsMemorySearchTabOpen && ActiveWorkspaceTab == MemorySearchTab;
     public bool IsBreakpointsTab => IsBreakpointsTabOpen && ActiveWorkspaceTab == BreakpointsTab;
+    public bool IsInjectTab => IsInjectTabOpen && ActiveWorkspaceTab == InjectTab;
+    public bool IsTraceTab => IsTraceTabOpen && ActiveWorkspaceTab == TraceTab;
     public bool IsMetadataTabClosed => !IsMetadataTabOpen;
     public bool IsMapsTabClosed => !IsMapsTabOpen;
     public bool IsMemoryTabClosed => !IsMemoryTabOpen;
     public bool IsMemorySearchTabClosed => !IsMemorySearchTabOpen;
     public bool IsBreakpointsTabClosed => !IsBreakpointsTabOpen;
-    public bool HasOpenWorkspaceTabs => IsMetadataTabOpen || IsMapsTabOpen || IsMemoryTabOpen || IsMemorySearchTabOpen || IsBreakpointsTabOpen;
+    public bool IsInjectTabClosed => !IsInjectTabOpen;
+    public bool IsTraceTabClosed => !IsTraceTabOpen;
+    public bool HasOpenWorkspaceTabs => IsMetadataTabOpen || IsMapsTabOpen || IsMemoryTabOpen || IsMemorySearchTabOpen || IsBreakpointsTabOpen || IsInjectTabOpen || IsTraceTabOpen;
+    public long TraceEstimatedBytes => Math.Max(0, TraceMaximumInstructions) * 512L;
+    public string TraceEstimateText => $"预计最大日志 {Formatters.FormatBytes((ulong)Math.Max(0, TraceEstimatedBytes))}（按每条 512 字节保守估算）";
     public string FontScaleText => $"{FontScale}%";
     public string ConnectionStatusText => IsConnected ? "调试通道已就绪" : "未连接";
     public string FooterStatus => CurrentPage == "settings" ? $"设置 · 界面 · {FontScale}%" :
@@ -341,6 +397,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             _session.BreakpointHit += OnBreakpointHit;
             _session.WatchExpired += OnWatchExpired;
             _session.ConnectionLost += OnConnectionLost;
+            _session.TargetProcessLost += OnTargetProcessLost;
             await RefreshDevicesCoreAsync();
         });
     }
@@ -527,6 +584,401 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     }
 
     [RelayCommand]
+    private async Task InjectLibraryAsync() => await RunAsync("正在注入动态库", async () =>
+    {
+        var path = InjectLibraryPath.Trim();
+        if (path.Length == 0) throw new FormatException("请输入动态库在设备上的完整路径");
+        if (!path.StartsWith('/')) throw new FormatException("动态库路径必须是设备上的绝对路径");
+
+        // If a breakpoint is currently stopped, reuse its PC — no need to wait
+        // for the thread to enter a syscall.  This handles both watch-stopped
+        // ELF processes and manually paused App processes.
+        ulong knownPc = 0;
+        string pcSource = "";
+        if (IsExecutionStopped && LatestBreakpointHit is { } stoppedHit)
+        {
+            knownPc = stoppedHit.Pc;
+            pcSource = $"（使用已停住的断点 handle={stoppedHit.LogicalId}，TID={stoppedHit.Tid}，PC=0x{stoppedHit.Pc:X16}）";
+            InjectionStatus = $"检测到线程已被断点停住，将直接使用其 PC 注入{pcSource}";
+        }
+
+        var result = await RequireSession().InjectLibraryAsync(path, knownPc);
+        _pendingInjection = result;
+        var suffix = knownPc != 0
+            ? $"\n已使用已知 PC（0x{knownPc:X16}），无需等待 syscall。"
+            : "";
+        InjectionStatus = $"步骤1完成：{result.Summary}\n等待断点命中（logical_id={result.LogicalId}）后将自动重定向 PC 到 trampoline...{suffix}";
+    });
+
+    // Called from OnBreakpointHit when a hit matches a pending injection breakpoint.
+    private async Task CompleteInjectionIfPendingAsync(uint logicalId)
+    {
+        var inj = _pendingInjection;
+        // Match on the logical id returned by the bridge's inject-breakpoint registration.
+        if (inj is null || inj.LogicalId != logicalId) return;
+        _pendingInjection = null;
+        try
+        {
+            // Remove the injection breakpoint before redirecting PC.
+            // Without this, the trampoline's final "BR x9" (saved_pc) would
+            // re-trigger the same breakpoint and park the thread again.
+            try { await RequireSession().ClearBreakpointAsync(inj.LogicalId); } catch { /* best-effort */ }
+
+            await RequireSession().ResumeWithRegsAsync(inj.BpHandle, inj.TrampolineEntry);
+            InjectionStatus = $"注入成功：trampoline 已执行，__loader_dlopen 调度完成\ntrampoline=0x{inj.TrampolineVa:X16}，dlopen=0x{inj.DlopenVa:X16}";
+        }
+        catch (Exception ex)
+        {
+            InjectionStatus = $"注入 ResumeWithRegs 失败：{ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private async Task BrowseTraceElfAsync()
+    {
+        if (TraceElfPathRequested is null) return;
+        var path = await TraceElfPathRequested.Invoke();
+        if (!string.IsNullOrWhiteSpace(path)) TraceElfPath = path;
+    }
+
+    [RelayCommand]
+    private async Task BrowseTraceOutputAsync()
+    {
+        if (TraceOutputPathRequested is null) return;
+        var path = await TraceOutputPathRequested.Invoke();
+        if (!string.IsNullOrWhiteSpace(path)) TraceOutputPath = path;
+    }
+
+    [RelayCommand]
+    private void CancelTrace() => _traceCts?.Cancel();
+
+    [RelayCommand]
+    private async Task StartTraceAsync()
+    {
+        if (IsTraceRunning) return;
+        try
+        {
+            await StartTraceCoreAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            TraceStatus = "Trace 启动已取消";
+        }
+        catch (Exception error)
+        {
+            var message = Unwrap(error).Message;
+            TraceStatus = $"无法开始 Trace：{message}";
+            ErrorMessage = message;
+            IsTraceRunning = false;
+        }
+    }
+
+    internal async Task StartTraceCoreAsync()
+    {
+        var elfPathText = TraceElfPath.Trim();
+        if (elfPathText.Length == 0)
+            throw new InvalidOperationException("请先选择目标进程对应的本地 AArch64 ELF 文件");
+        var elfPath = Path.GetFullPath(elfPathText);
+        if (!File.Exists(elfPath))
+            throw new FileNotFoundException("指定的本地 ELF 文件不存在，请重新选择", elfPath);
+
+        var outputPathText = TraceOutputPath.Trim();
+        if (outputPathText.Length == 0)
+            throw new InvalidOperationException("请选择本地 Trace 日志保存路径");
+        var outputPath = Path.GetFullPath(outputPathText);
+        if (string.IsNullOrWhiteSpace(TracePythonExecutable))
+            throw new FormatException("请输入 Python 可执行文件");
+        if (string.IsNullOrWhiteSpace(TraceDevicePath) || !TraceDevicePath.StartsWith('/'))
+            throw new FormatException("设备日志路径必须是绝对路径");
+
+        var session = RequireSession();
+        var connection = Connection ?? throw new InvalidOperationException("请先连接设备");
+        _ = Metadata ?? throw new InvalidOperationException("请先打开需要 Trace 的目标进程");
+        var thread = SelectedTraceThread ?? throw new InvalidOperationException("请选择执行 Trace 的线程");
+        if (TraceMaximumInstructions is < 1 or > 100_000_000)
+            throw new ArgumentOutOfRangeException(nameof(TraceMaximumInstructions), "最大指令数必须在 1 到 100,000,000 之间");
+        var start = ParseAddress(TraceStartAddress);
+        var end = ParseAddress(TraceEndAddress);
+        var loadBias = ParseAddress(TraceLoadBias);
+        if (start >= end) throw new InvalidOperationException("Trace 结束地址必须大于开始地址");
+        if ((start & 3) != 0 || (end & 3) != 0) throw new InvalidOperationException("ARM64 Trace 地址必须按 4 字节对齐");
+        if (start < loadBias) throw new InvalidOperationException("Trace 开始地址不能小于 ELF load bias");
+
+        var outputDirectory = Path.GetDirectoryName(outputPath);
+        if (string.IsNullOrWhiteSpace(outputDirectory)) throw new InvalidOperationException("本地输出目录无效");
+        Directory.CreateDirectory(outputDirectory);
+        var drive = new DriveInfo(Path.GetPathRoot(outputPath)!);
+        if (drive.AvailableFreeSpace < TraceEstimatedBytes)
+            throw new IOException($"本地磁盘可用空间不足：预计 {Formatters.FormatBytes((ulong)TraceEstimatedBytes)}，可用 {Formatters.FormatBytes((ulong)drive.AvailableFreeSpace)}");
+        var adb = await AdbClient.CreateAsync();
+        var remoteAvailableBytes = await adb.GetRemoteAvailableBytesAsync(connection.Device.Serial, TraceDevicePath);
+        if (remoteAvailableBytes is { } available && available < TraceEstimatedBytes)
+            throw new IOException($"设备磁盘可用空间不足：预计 {Formatters.FormatBytes((ulong)TraceEstimatedBytes)}，可用 {Formatters.FormatBytes((ulong)available)}");
+        if (TraceEstimatedBytes >= TraceConfirmationThresholdBytes &&
+            !await ConfirmAsync("Trace 可能占用大量磁盘空间",
+                $"最多记录 {TraceMaximumInstructions:N0} 条指令，预计日志上限约 {Formatters.FormatBytes((ulong)TraceEstimatedBytes)}。日志还会同步一份到设备 {TraceDevicePath}。是否继续？"))
+            return;
+
+        _traceCts = new CancellationTokenSource();
+        var cancellationToken = _traceCts.Token;
+        IsTraceRunning = true;
+        _traceTargetTid = thread.Tid;
+        TraceInstructionCount = 0;
+        TraceBytesWritten = 0;
+        TraceStatus = $"等待 TID {thread.Tid} 执行到 0x{start:x}";
+        uint? armedBreakpointId = null;
+        uint? activeStopId = null;
+        try
+        {
+            var entryBreakpoint = await session.SetThreadBreakpointAsync(thread.Tid, thread.StartTimeTicks, start, CancellationToken.None);
+            armedBreakpointId = entryBreakpoint.Id;
+            var entryHit = await PrepareTraceHitWaiterAsync(entryBreakpoint.Id, thread.Tid, start, cancellationToken);
+            if (entryHit.LogicalId != entryBreakpoint.Id)
+                throw new InvalidOperationException("Trace 入口命中了非预期断点");
+            await session.ClearBreakpointAsync(entryBreakpoint.Id, cancellationToken);
+            armedBreakpointId = null;
+            activeStopId = entryBreakpoint.Id;
+
+            var initialState = CreateTraceState(entryHit);
+            var service = new HybridTraceService(session);
+            var result = await service.RunAsync(
+                new HybridTraceRequest(
+                    TracePythonExecutable.Trim(), elfPath, outputPath, Path.GetFileName(elfPath),
+                    loadBias, start, end, TraceMaximumInstructions, initialState),
+                async (barrier, token) =>
+                {
+                    if (activeStopId is null) throw new InvalidOperationException("Trace 已失去线程停止控制权");
+                    BreakpointHit hit;
+                    if (barrier.Kind == "synchronize")
+                    {
+                        await CommitTraceStateAndResumeAsync(
+                            session, activeStopId.Value, thread.Tid, BreakpointResumeAction.SingleStep,
+                            barrier.State, barrier.Writes, token);
+                        var synchronizationHit = await PrepareTraceHitWaiterAsync(
+                            activeStopId.Value, thread.Tid, null, token);
+                        var synchronizedState = CreateTraceState(synchronizationHit);
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                        {
+                            TraceInstructionCount = barrier.InstructionCount + 1;
+                            TraceStatus = $"已记录 {TraceInstructionCount:N0} 条 · 已刷新运行时上下文";
+                        });
+                        return synchronizedState;
+                    }
+                    if (barrier.Kind == "external_call")
+                    {
+                        if (barrier.ReturnAddress == 0)
+                            throw new InvalidOperationException("无法确定外部调用的返回地址");
+                        var returnBreakpoint = await session.SetThreadBreakpointAsync(
+                            thread.Tid, thread.StartTimeTicks, barrier.ReturnAddress, CancellationToken.None);
+                        armedBreakpointId = returnBreakpoint.Id;
+                        await CommitTraceStateAndResumeAsync(
+                            session, activeStopId.Value, thread.Tid, BreakpointResumeAction.Continue,
+                            barrier.State, barrier.Writes, token);
+                        activeStopId = null;
+                        hit = await PrepareTraceHitWaiterAsync(returnBreakpoint.Id, thread.Tid, barrier.ReturnAddress, token);
+                        if (hit.LogicalId != returnBreakpoint.Id)
+                            throw new InvalidOperationException("外部函数返回命中了非预期断点");
+                        await session.ClearBreakpointAsync(returnBreakpoint.Id, token);
+                        armedBreakpointId = null;
+                        activeStopId = returnBreakpoint.Id;
+                    }
+                    else
+                    {
+                        var currentStopId = activeStopId.Value;
+                        var stepHitTask = PrepareTraceHitWaiterAsync(currentStopId, thread.Tid, null, token);
+                        await CommitTraceStateAndResumeAsync(
+                            session, currentStopId, thread.Tid, BreakpointResumeAction.SingleStep,
+                            barrier.State, barrier.Writes, token);
+                        hit = await stepHitTask;
+                    }
+                    var state = CreateTraceState(hit);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        TraceInstructionCount = barrier.InstructionCount + 1;
+                        TraceStatus = $"已记录 {TraceInstructionCount:N0} 条 · PC 0x{state.Pc:x}";
+                    });
+                    return state;
+                },
+                status => Dispatcher.UIThread.Post(() => TraceStatus = status),
+                cancellationToken);
+
+            if (activeStopId is null) throw new InvalidOperationException("Trace 完成时线程未处于受控停止状态");
+            await CommitTraceStateAndResumeAsync(
+                session, activeStopId.Value, thread.Tid, BreakpointResumeAction.Continue,
+                result.State, result.Writes, cancellationToken);
+            activeStopId = null;
+
+            await adb.PushAsync(connection.Device.Serial, outputPath, TraceDevicePath, cancellationToken);
+            TraceInstructionCount = result.InstructionCount;
+            TraceBytesWritten = result.BytesWritten;
+            TraceStatus = $"Trace 完成：{result.InstructionCount:N0} 条，{Formatters.FormatBytes((ulong)result.BytesWritten)}；已保存到本地和设备";
+        }
+        catch (OperationCanceledException)
+        {
+            TraceStatus = "Trace 已取消";
+        }
+        catch (Exception error)
+        {
+            TraceStatus = $"Trace 失败：{Unwrap(error).Message}";
+            ErrorMessage = Unwrap(error).Message;
+        }
+        finally
+        {
+            CancelTraceHitWaiter();
+            if (armedBreakpointId is { } armed)
+            {
+                try { await session.ClearBreakpointAsync(armed); } catch { }
+                await TryReleaseTraceStopAsync(session, armed, thread.Tid);
+            }
+            if (activeStopId is { } stopped)
+                await TryReleaseTraceStopAsync(session, stopped, thread.Tid);
+            List<uint> pendingStopIds;
+            lock (_traceHitLock)
+            {
+                pendingStopIds = _tracePendingHits.Keys
+                    .Where(key => key.Tid == thread.Tid)
+                    .Select(key => key.LogicalId)
+                    .Distinct()
+                    .ToList();
+                _tracePendingHits.Clear();
+                _traceTargetTid = 0;
+            }
+            foreach (var pendingStopId in pendingStopIds)
+                await TryReleaseTraceStopAsync(session, pendingStopId, thread.Tid);
+            _traceCts.Dispose();
+            _traceCts = null;
+            IsTraceRunning = false;
+        }
+    }
+
+    private static async Task TryReleaseTraceStopAsync(DebugSession session, uint logicalId, int tid)
+    {
+        for (var attempt = 0; attempt < 30; attempt++)
+        {
+            try
+            {
+                await session.ResumeBreakpointAsync(logicalId, tid, BreakpointResumeAction.Continue);
+                return;
+            }
+            catch when (attempt < 29)
+            {
+                await Task.Delay(100);
+            }
+            catch
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task<BreakpointHit> PrepareTraceHitWaiterAsync(
+        uint logicalId,
+        int tid,
+        ulong? address,
+        CancellationToken cancellationToken)
+    {
+        TaskCompletionSource<BreakpointHit> completion;
+        lock (_traceHitLock)
+        {
+            if (_tracePendingHits.Remove((logicalId, tid), out var pending))
+            {
+                if (address is null || pending.Pc == address)
+                    return pending;
+                throw new InvalidOperationException($"Trace 断点 0x{pending.Pc:x} 与预期地址 0x{address:x} 不匹配");
+            }
+            if (_traceHitWaiter is not null) throw new InvalidOperationException("已有 Trace 断点等待请求");
+            completion = new TaskCompletionSource<BreakpointHit>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _traceHitWaiter = completion;
+            _traceExpectedLogicalId = logicalId;
+            _traceExpectedTid = tid;
+            _traceExpectedAddress = address;
+        }
+        using var registration = cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+        try { return await completion.Task; }
+        finally
+        {
+            lock (_traceHitLock)
+            {
+                if (ReferenceEquals(_traceHitWaiter, completion))
+                {
+                    _traceHitWaiter = null;
+                    _traceExpectedLogicalId = null;
+                    _traceExpectedAddress = null;
+                }
+            }
+        }
+    }
+
+    private void CancelTraceHitWaiter()
+    {
+        TaskCompletionSource<BreakpointHit>? completion;
+        lock (_traceHitLock)
+        {
+            completion = _traceHitWaiter;
+            _traceHitWaiter = null;
+            _traceExpectedLogicalId = null;
+            _traceExpectedAddress = null;
+        }
+        completion?.TrySetCanceled();
+    }
+
+    private static TraceMachineState CreateTraceState(BreakpointHit hit)
+    {
+        var values = hit.GeneralRegisterRows.ToDictionary(register => register.Name, register => ParseAddress(register.Value), StringComparer.OrdinalIgnoreCase);
+        var registers = new ulong[31];
+        for (var index = 0; index < registers.Length; index++)
+        {
+            if (!values.TryGetValue($"X{index}", out registers[index]))
+                throw new InvalidDataException($"断点事件缺少 X{index} 寄存器");
+        }
+        if (!values.TryGetValue("PSTATE", out var pstate))
+            throw new InvalidDataException("断点事件缺少 PSTATE");
+        return new TraceMachineState(registers, hit.Pc, hit.Sp, pstate);
+    }
+
+    private static async Task CommitTraceStateAndResumeAsync(
+        DebugSession session,
+        uint logicalId,
+        int tid,
+        BreakpointResumeAction action,
+        TraceMachineState state,
+        IReadOnlyList<TraceMemoryWrite> writes,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var originals = new List<TraceMemoryWrite>(writes.Count);
+        foreach (var write in writes)
+        {
+            var original = await session.ReadMemoryAsync(
+                write.Address, write.Data.Length, MemoryReadMethod.Kernel, cancellationToken);
+            if (original.BytesRead != (uint)write.Data.Length)
+                throw new IOException($"提交 Trace 状态前读取 0x{write.Address:x} 发生短读");
+            if (write.ExpectedData is not null && !original.Data.AsSpan().SequenceEqual(write.ExpectedData))
+                throw new InvalidOperationException($"地址 0x{write.Address:x} 在模拟期间被其他线程修改，已拒绝覆盖并终止 Trace");
+            originals.Add(new TraceMemoryWrite(write.Address, original.Data));
+        }
+
+        var written = 0;
+        try
+        {
+            for (; written < writes.Count; written++)
+                await session.WriteMemoryAsync(writes[written].Address, writes[written].Data, CancellationToken.None);
+            await session.ResumeStoppedWithRegistersAsync(
+                logicalId, tid, action, state.Registers, state.Pc, state.Sp, state.Pstate,
+                CancellationToken.None);
+        }
+        catch
+        {
+            for (var index = written - 1; index >= 0; index--)
+            {
+                try { await session.WriteMemoryAsync(originals[index].Address, originals[index].Data, CancellationToken.None); }
+                catch { }
+            }
+            throw;
+        }
+    }
+
+    [RelayCommand]
     private async Task ShowAppProcessesAsync()
     {
         if (AppOnly) return;
@@ -591,6 +1043,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
         Metadata = metadata;
         MemoryAddress = BreakpointAddress = DisassemblyAddress = Formatters.Hex(metadata.StartCode);
+        TraceStartAddress = Formatters.Hex(metadata.StartCode);
+        TraceEndAddress = Formatters.Hex(metadata.EndCode);
         MemoryOffset = "0";
         RefreshMetadataRows();
         EnsureActiveWorkspaceTab();
@@ -605,12 +1059,20 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         var threads = await threadsTask;
         var regions = await regionsTask;
         var breakpoints = await breakpointsTask;
-        if (threads.Value is not null) Replace(Threads, threads.Value);
+        if (threads.Value is not null)
+        {
+            Replace(Threads, threads.Value);
+            SelectedTraceThread = Threads.FirstOrDefault(thread => thread.Tid == metadata.Pid) ?? Threads.FirstOrDefault();
+        }
         if (regions.Value is not null)
         {
             Replace(Regions, regions.Value);
             ApplyRegionFilter();
             NotifyAddressSpaceText();
+            var executableRegion = Regions.FirstOrDefault(region =>
+                region.Start <= metadata.StartCode && metadata.StartCode < region.End);
+            if (executableRegion is not null)
+                TraceLoadBias = Formatters.Hex(executableRegion.Start - Math.Min(executableRegion.Start, executableRegion.Offset));
         }
         if (breakpoints.Value is not null) Replace(Breakpoints, breakpoints.Value);
         NotifyProcessDetails();
@@ -636,6 +1098,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             case MemoryTab: IsMemoryTabOpen = true; break;
             case MemorySearchTab: IsMemorySearchTabOpen = true; break;
             case BreakpointsTab: IsBreakpointsTabOpen = true; break;
+            case InjectTab: IsInjectTabOpen = true; break;
+            case TraceTab: IsTraceTabOpen = true; break;
         }
         ActiveWorkspaceTab = normalized;
         OnPropertyChanged(nameof(FooterStatus));
@@ -652,6 +1116,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             case MemoryTab: IsMemoryTabOpen = false; break;
             case MemorySearchTab: IsMemorySearchTabOpen = false; break;
             case BreakpointsTab: IsBreakpointsTabOpen = false; break;
+            case InjectTab: IsInjectTabOpen = false; break;
+            case TraceTab: IsTraceTabOpen = false; break;
         }
         if (ActiveWorkspaceTab == normalized) EnsureActiveWorkspaceTab();
     }
@@ -664,6 +1130,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         IsMemoryTabOpen = true;
         IsMemorySearchTabOpen = true;
         IsBreakpointsTabOpen = true;
+        IsInjectTabOpen = true;
+        IsTraceTabOpen = true;
         EnsureActiveWorkspaceTab();
     }
 
@@ -673,7 +1141,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             ActiveWorkspaceTab == MapsTab && IsMapsTabOpen ||
             ActiveWorkspaceTab == MemoryTab && IsMemoryTabOpen ||
             ActiveWorkspaceTab == MemorySearchTab && IsMemorySearchTabOpen ||
-            ActiveWorkspaceTab == BreakpointsTab && IsBreakpointsTabOpen)
+            ActiveWorkspaceTab == BreakpointsTab && IsBreakpointsTabOpen ||
+            ActiveWorkspaceTab == InjectTab && IsInjectTabOpen ||
+            ActiveWorkspaceTab == TraceTab && IsTraceTabOpen)
             return;
 
         ActiveWorkspaceTab = IsMetadataTabOpen ? MetadataTab
@@ -681,13 +1151,15 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             : IsMemoryTabOpen ? MemoryTab
             : IsMemorySearchTabOpen ? MemorySearchTab
             : IsBreakpointsTabOpen ? BreakpointsTab
+            : IsInjectTabOpen ? InjectTab
+            : IsTraceTabOpen ? TraceTab
             : "";
     }
 
     private static bool TryNormalizeTab(string? tab, out string normalized)
     {
         normalized = tab?.Trim().ToLowerInvariant() ?? "";
-        return normalized is MetadataTab or MapsTab or MemoryTab or MemorySearchTab or BreakpointsTab;
+        return normalized is MetadataTab or MapsTab or MemoryTab or MemorySearchTab or BreakpointsTab or InjectTab or TraceTab;
     }
 
     [RelayCommand]
@@ -773,6 +1245,24 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         => await CopyToClipboardAsync(register?.Value);
 
     [RelayCommand]
+    private async Task CopyAllRegistersAsync()
+    {
+        if (LatestBreakpointHit is not { } hit) return;
+        var registers = new List<RegisterValue>
+        {
+            new("通用", "PC", hit.PcText, "程序计数器"),
+            new("通用", "SP", hit.SpText, "栈指针"),
+        };
+        registers.AddRange(hit.GeneralRegisterRows);
+        registers.AddRange(hit.ExtendedRegisterRows);
+        var text = string.Join(Environment.NewLine, registers
+            .GroupBy(register => register.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .Select(register => $"{register.Name} = {register.Value}"));
+        await CopyToClipboardAsync(text);
+    }
+
+    [RelayCommand]
     private async Task ViewRegisterMemoryAsync(RegisterValue? register)
     {
         if (!TryParseRegisterAddress(register, out var address))
@@ -802,6 +1292,22 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
     [RelayCommand]
     private async Task DisassembleAsync() => await RunAsync($"正在反编译 · {SelectedMemoryReadMethod.Name}", DisassembleCoreAsync);
+
+    [RelayCommand]
+    private async Task CopyDisassemblyInstructionAsync(DisassemblyLine? line) =>
+        await CopyToClipboardAsync(line?.Instruction);
+
+    [RelayCommand]
+    private async Task CopyDisassemblyOperandAsync(DisassemblyLine? line) =>
+        await CopyToClipboardAsync(line?.Operand);
+
+    [RelayCommand]
+    private async Task CopyDisassemblyAddressAsync(DisassemblyLine? line) =>
+        await CopyToClipboardAsync(line?.Address);
+
+    [RelayCommand]
+    private async Task CopyDisassemblyBytesAsync(DisassemblyLine? line) =>
+        await CopyToClipboardAsync(line?.Bytes);
 
     private async Task DisassembleCoreAsync()
     {
@@ -1452,6 +1958,32 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     private void OnBreakpointHit(BreakpointHit hit)
     {
         ObserveBreakpointSequence(hit.Sequence);
+        TaskCompletionSource<BreakpointHit>? traceWaiter = null;
+        lock (_traceHitLock)
+        {
+            if (_traceHitWaiter is not null && hit.IsStopped &&
+                hit.Tid == _traceExpectedTid &&
+                hit.LogicalId == _traceExpectedLogicalId &&
+                (_traceExpectedAddress is null || hit.Pc == _traceExpectedAddress))
+            {
+                traceWaiter = _traceHitWaiter;
+            }
+            else if (IsTraceRunning && hit.IsStopped && hit.Tid == _traceTargetTid)
+            {
+                _tracePendingHits[(hit.LogicalId, hit.Tid)] = hit;
+                traceWaiter = _traceHitWaiter;
+                if (traceWaiter is not null)
+                    traceWaiter.TrySetException(new InvalidOperationException(
+                        $"Trace 期间命中非预期断点 {hit.LogicalId} @ 0x{hit.Pc:x}"));
+            }
+        }
+        if (traceWaiter is not null)
+        {
+            traceWaiter.TrySetResult(hit);
+            return;
+        }
+        // Auto-complete injection if this hit is from our injected breakpoint.
+        _ = CompleteInjectionIfPendingAsync(hit.LogicalId);
         if (hit.IsExternalDebuggerHandoff)
         {
             Dispatcher.UIThread.Post(() => SetStartupEventStatus(
@@ -1536,6 +2068,23 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         ErrorMessage = $"设备连接已断开：{reason}";
     });
 
+    private void OnTargetProcessLost(ProcessMetadata process, string reason) => Dispatcher.UIThread.Post(() =>
+    {
+        if (Metadata is not { } current || current.Pid != process.Pid || current.StartTimeTicks != process.StartTimeTicks) return;
+        ResolveConfirmation(false);
+        _queuedProcess = null;
+        foreach (var item in Processes.Where(value => value.Pid == process.Pid && value.StartTimeTicks == process.StartTimeTicks).ToArray())
+            Processes.Remove(item);
+        foreach (var item in FilteredProcesses.Where(value => value.Pid == process.Pid && value.StartTimeTicks == process.StartTimeTicks).ToArray())
+            FilteredProcesses.Remove(item);
+        ClearProcessContext();
+        ErrorMessage = $"目标进程 {process.Name}（PID {process.Pid}）已结束：{reason}";
+        BusyText = null;
+        OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(FooterStatus));
+        NotifyCounts();
+    });
+
     private void OnWatchExpired(uint logicalId) => Dispatcher.UIThread.Post(() =>
     {
         var rule = StartupRules.FirstOrDefault(value => value.Id == logicalId);
@@ -1545,6 +2094,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
     private void ClearProcessContext(int? preserveBreakpointPid = null)
     {
+        _traceCts?.Cancel();
+        CancelTraceHitWaiter();
         var preservedLatest = preserveBreakpointPid is int pid && LatestBreakpointHit?.Pid == pid
             ? LatestBreakpointHit
             : null;
@@ -1813,6 +2364,12 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                         IsLatestBreakpointRemoved = _removedBreakpointIds.Contains(newest.LogicalId);
                         IsExecutionStopped = newest.IsStopped;
                         DisassemblyStatus = $"{newest.StateText} · {newest.TypeText} · PC {newest.PcText} · TID {newest.Tid}";
+                        if (newest.IsSingleStep && newest.IsStopped)
+                        {
+                            DisassemblyAddress = newest.PcText;
+                            DisassemblyOffset = "0";
+                            _ = DisassembleAsync();
+                        }
                     }
                     var dropped = Interlocked.Exchange(ref _droppedHitCount, 0);
                     if (dropped != 0)
@@ -1887,11 +2444,14 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         _regionSearchDebounce?.Dispose();
         _memorySearchCts?.Cancel();
         _memorySearchCts?.Dispose();
+        _traceCts?.Cancel();
+        CancelTraceHitWaiter();
         if (_session is not null)
         {
             _session.BreakpointHit -= OnBreakpointHit;
             _session.WatchExpired -= OnWatchExpired;
             _session.ConnectionLost -= OnConnectionLost;
+            _session.TargetProcessLost -= OnTargetProcessLost;
             await _session.DisposeAsync();
             _session = null;
         }

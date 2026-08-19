@@ -10,8 +10,13 @@ internal enum WireCommand : ushort
     SetBreakpoint = 20, ClearBreakpoint = 21, ListBreakpoints = 22,
     ResumeBreakpoint = 23,
     AddWatch = 24, ClearWatch = 25, ListWatches = 26,
+    WriteMemory = 27, InjectLibrary = 28, ResumeWithRegs = 29,
+    SetThreadBreakpoint = 30, ResumeStoppedWithRegs = 31,
+    StartTraceSession = 40, TraceSessionStatus = 41, TraceSessionEvents = 42,
+    TraceSessionStop = 43, TraceSessionExport = 44,
     BreakpointHit = 0x8001,
     WatchExpired = 0x8002,
+    TraceEvent = 0x8003,
 }
 
 [Flags]
@@ -29,7 +34,7 @@ internal sealed class BridgeResponseException(int status, string message) : Exce
 internal static class WireProtocol
 {
     public const uint Magic = 0x4742444b;
-    public const ushort Version = 5;
+    public const ushort Version = 9;
     public const int HeaderSize = 32;
     public const int MaxPayload = 8 * 1024 * 1024;
     public const int TokenSize = 32;

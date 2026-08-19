@@ -231,12 +231,6 @@
                     </StackPanel>
                   </Border>
 
-                  <Border Margin="12,0,12,8" Padding="10" CornerRadius="8"
-                          Background="#FFF8E8" BorderBrush="#E9C76A" BorderThickness="1">
-                    <TextBlock Text="规则为一次性：超时时仍未命中才会自动取消；一旦命中并暂停，超时不再生效，只能通过继续、单步或断开会话释放线程。"
-                               Foreground="#725515" TextWrapping="Wrap" />
-                  </Border>
-
                   <ItemsControl ItemsSource="{Binding StartupRules}">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate x:DataType="model:EarlyAttachRule">
@@ -337,6 +331,16 @@
                     <Button Content="反编译" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="breakpoints"
                             Classes="editorTab" Classes.active="{Binding IsBreakpointsTab}" />
                     <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="breakpoints" Classes="tabClose" />
+                  </Grid>
+                  <Grid IsVisible="{Binding IsInjectTabOpen}" ColumnDefinitions="Auto,Auto">
+                    <Button Content="注入" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="inject"
+                            Classes="editorTab" Classes.active="{Binding IsInjectTab}" />
+                    <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="inject" Classes="tabClose" />
+                  </Grid>
+                  <Grid IsVisible="{Binding IsTraceTabOpen}" ColumnDefinitions="Auto,Auto">
+                    <Button Content="Trace" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="trace"
+                            Classes="editorTab" Classes.active="{Binding IsTraceTab}" />
+                    <Button Grid.Column="1" Content="×" Command="{Binding CloseWorkspaceTabCommand}" CommandParameter="trace" Classes="tabClose" />
                   </Grid>
                   <Button Content="＋" Classes="soft" ToolTip.Tip="恢复全部工作区标签" Command="{Binding ReopenAllWorkspaceTabsCommand}" />
                 </StackPanel>
@@ -721,6 +725,14 @@
                                   Classes.currentLine="{Binding IsCurrentInstruction}"
                                   Classes.breakpointLine="{Binding HasBreakpoint}"
                                   Margin="3,1">
+                            <Border.ContextMenu>
+                              <ContextMenu>
+                                <MenuItem Header="复制指令 + 操作数" Click="CopyDisassemblyInstruction_OnClick" />
+                                <MenuItem Header="复制操作数" Click="CopyDisassemblyOperand_OnClick" />
+                                <MenuItem Header="复制地址" Click="CopyDisassemblyAddress_OnClick" />
+                                <MenuItem Header="复制字节码" Click="CopyDisassemblyBytes_OnClick" />
+                              </ContextMenu>
+                            </Border.ContextMenu>
                             <Grid ColumnDefinitions="34,190,145,110,*" MinWidth="0">
                               <Button Content="{Binding BreakpointGlyph}"
                                       Classes="breakpointGutter"
@@ -752,7 +764,11 @@
                     <TextBlock Text="寄存器 / 最近断点" FontWeight="Bold" FontSize="{DynamicResource FontLg}" />
                     <TextBlock Grid.Row="1" Text="{Binding DebugExecutionStatus}" Classes="caption"
                                TextWrapping="Wrap" />
-                    <CheckBox Grid.Row="2" Content="展开全部寄存器" IsChecked="{Binding ShowAllRegisters}" />
+                    <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                      <CheckBox Content="展开全部寄存器" IsChecked="{Binding ShowAllRegisters}" VerticalAlignment="Center" />
+                      <Button Grid.Column="1" Classes="soft" Content="复制全部寄存器"
+                              Command="{Binding CopyAllRegistersCommand}" />
+                    </Grid>
                     <ListBox Grid.Row="3" ItemsSource="{Binding RegisterRows}" Background="Transparent" BorderThickness="0"
                              ScrollViewer.HorizontalScrollBarVisibility="Auto">
                       <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel CacheLength="1" /></ItemsPanelTemplate></ListBox.ItemsPanel>
@@ -787,6 +803,129 @@
               </Grid>
             </Grid>
 
+            <!-- Inject tab -->
+            <ScrollViewer Grid.Row="2" IsVisible="{Binding IsInjectTab}" HorizontalScrollBarVisibility="Disabled">
+              <StackPanel Margin="20" Spacing="14" MaxWidth="680">
+                <TextBlock Text="动态库注入" FontSize="{DynamicResource FontXl}" FontWeight="Bold" />
+                <TextBlock Classes="caption" TextWrapping="Wrap">
+                  内核以 root 凭据打开 .so，复制为匿名 shmem fd，绕过目标进程的 DAC 限制安装到其 fd 表，再构建 ARM64 trampoline 并借助硬件断点将线程 PC 重定向，触发 so 的 constructor。
+                </TextBlock>
+
+                <Border Padding="10,8" CornerRadius="6" Background="#FFF3CD" BorderBrush="#FFC107" BorderThickness="1">
+                  <TextBlock TextWrapping="Wrap" Foreground="#856404">
+                    SELinux Enforcing 下 shmem 文件 label 为 tmpfs，目标进程可能无法 stat/read/execute，导致 dlopen 失败。注入前请先执行：adb shell su -c setenforce 0
+                  </TextBlock>
+                </Border>
+
+                <Border Classes="card">
+                  <StackPanel Spacing="10">
+                    <TextBlock Text="设备上的 .so 路径" FontWeight="Bold" />
+                    <TextBlock Classes="caption" TextWrapping="Wrap">
+                      填入已推送到设备的共享库绝对路径。目标进程必须已在左侧进程侧栏中打开，且有线程阻塞在 syscall（epoll_wait / binder / futex 等），或被启动监听功能停住。
+                    </TextBlock>
+                    <TextBox Text="{Binding InjectLibraryPath, UpdateSourceTrigger=PropertyChanged}"
+                             PlaceholderText="/data/local/tmp/payload.so" />
+                    <!-- Show whether a stopped thread is available for direct injection -->
+                    <Border Padding="8,6" CornerRadius="4"
+                            Background="#E8F5E9" BorderBrush="#66BB6A" BorderThickness="1"
+                            IsVisible="{Binding IsExecutionStopped}">
+                      <TextBlock TextWrapping="Wrap" Foreground="#2E7D32">
+                        ✓ 线程已被断点停住，点击"注入"将直接使用当前 PC，无需等待 syscall 阻塞。
+                      </TextBlock>
+                    </Border>
+                    <Border Padding="8,6" CornerRadius="4"
+                            Background="#F5F5F5" BorderBrush="{DynamicResource Line}" BorderThickness="1"
+                            IsVisible="{Binding !IsExecutionStopped}">
+                      <TextBlock TextWrapping="Wrap" Classes="caption">
+                        目标进程未被断点停住。需要目标线程阻塞在 syscall（epoll_wait / binder / futex 等），或先用启动监听功能停住进程后再注入。
+                      </TextBlock>
+                    </Border>
+                    <Button Content="注入动态库" Classes="primary" MinWidth="140"
+                            Command="{Binding InjectLibraryCommand}"
+                            IsEnabled="{Binding HasProcess}" />
+                    <Border IsVisible="{Binding InjectionStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                            Padding="10,8" CornerRadius="6" Background="{DynamicResource Green50}"
+                            BorderBrush="{DynamicResource Line}" BorderThickness="1">
+                      <TextBlock Text="{Binding InjectionStatus}" TextWrapping="Wrap" />
+                    </Border>
+                  </StackPanel>
+                </Border>
+
+              </StackPanel>
+            </ScrollViewer>
+
+            <!-- Hybrid Trace tab -->
+            <ScrollViewer Grid.Row="2" IsVisible="{Binding IsTraceTab}" HorizontalScrollBarVisibility="Disabled">
+              <StackPanel Margin="20" Spacing="14" MaxWidth="940">
+                <TextBlock Text="函数 Trace" FontSize="{DynamicResource FontXl}" FontWeight="Bold" />
+                <TextBlock Classes="caption" TextWrapping="Wrap"
+                           Text="入口硬件断点捕获真实线程上下文；ELF 由 pyelftools 映射到 Unicorn，普通 ARM64 指令在本机批量模拟。系统指令、原子/SIMD 指令及外部函数调用会回退到设备真实执行，再继续模拟。" />
+
+                <Border Classes="card">
+                  <StackPanel Spacing="12">
+                    <TextBlock Text="ELF 与输出" FontWeight="Bold" />
+                    <Grid ColumnDefinitions="150,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="8">
+                      <TextBlock Text="本地 ELF" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Column="1" Text="{Binding TraceElfPath}" IsEnabled="{Binding !IsTraceRunning}" />
+                      <Button Grid.Column="2" Content="选择…" Classes="soft" Command="{Binding BrowseTraceElfCommand}" IsEnabled="{Binding !IsTraceRunning}" />
+
+                      <TextBlock Grid.Row="1" Text="本地日志" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding TraceOutputPath}" IsEnabled="{Binding !IsTraceRunning}" />
+                      <Button Grid.Row="1" Grid.Column="2" Content="选择…" Classes="soft" Command="{Binding BrowseTraceOutputCommand}" IsEnabled="{Binding !IsTraceRunning}" />
+
+                      <TextBlock Grid.Row="2" Text="设备日志" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding TraceDevicePath}" FontFamily="Cascadia Code,Consolas" IsEnabled="{Binding !IsTraceRunning}" />
+
+                      <TextBlock Grid.Row="3" Text="Python" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding TracePythonExecutable}" IsEnabled="{Binding !IsTraceRunning}" />
+                    </Grid>
+                  </StackPanel>
+                </Border>
+
+                <Border Classes="card">
+                  <StackPanel Spacing="12">
+                    <TextBlock Text="运行范围与线程" FontWeight="Bold" />
+                    <Grid ColumnDefinitions="150,*,150,*" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="8" RowSpacing="8">
+                      <TextBlock Text="开始地址" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Column="1" Text="{Binding TraceStartAddress}" FontFamily="Cascadia Code,Consolas" IsEnabled="{Binding !IsTraceRunning}" />
+                      <TextBlock Grid.Column="2" Text="结束地址（开区间）" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Column="3" Text="{Binding TraceEndAddress}" FontFamily="Cascadia Code,Consolas" IsEnabled="{Binding !IsTraceRunning}" />
+
+                      <TextBlock Grid.Row="1" Text="ELF load bias" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding TraceLoadBias}" FontFamily="Cascadia Code,Consolas" IsEnabled="{Binding !IsTraceRunning}" />
+                      <TextBlock Grid.Row="1" Grid.Column="2" Text="目标线程" Classes="caption" VerticalAlignment="Center" />
+                      <ComboBox Grid.Row="1" Grid.Column="3" ItemsSource="{Binding Threads}" SelectedItem="{Binding SelectedTraceThread}" IsEnabled="{Binding !IsTraceRunning}">
+                        <ComboBox.ItemTemplate>
+                          <DataTemplate x:DataType="model:ThreadInfo">
+                            <TextBlock Text="{Binding Tid, StringFormat='TID {0}'}" ToolTip.Tip="{Binding Name}" />
+                          </DataTemplate>
+                        </ComboBox.ItemTemplate>
+                      </ComboBox>
+
+                      <TextBlock Grid.Row="2" Text="最大指令数" Classes="caption" VerticalAlignment="Center" />
+                      <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding TraceMaximumInstructions}" IsEnabled="{Binding !IsTraceRunning}" />
+                      <TextBlock Grid.Row="2" Grid.Column="2" Grid.ColumnSpan="2" Text="{Binding TraceEstimateText}" Classes="caption" VerticalAlignment="Center" TextWrapping="Wrap" />
+                    </Grid>
+                  </StackPanel>
+                </Border>
+
+                <Border Background="#FFF9E9" BorderBrush="#EDD89A" BorderThickness="1" CornerRadius="10" Padding="12">
+                  <TextBlock TextWrapping="Wrap" Foreground="#6E5B1F"
+                             Text="Trace 会把 Unicorn 产生的寄存器和内存结果提交回真实线程，从而跳过已成功模拟的指令。仅适合无未建模外部副作用的函数；遇到关键节点会自动使用硬件单步或返回地址断点。开始前请确保 Python 已安装 unicorn、capstone、pyelftools。" />
+                </Border>
+
+                <WrapPanel ItemSpacing="8" LineSpacing="8">
+                  <Button Content="开始 Trace" Classes="primary" MinWidth="140" Command="{Binding StartTraceCommand}" IsEnabled="{Binding !IsTraceRunning}" />
+                  <Button Content="取消" Background="#FCEEEB" Foreground="#963B30" MinWidth="100" Command="{Binding CancelTraceCommand}" IsEnabled="{Binding IsTraceRunning}" />
+                  <TextBlock Text="{Binding TraceStatus}" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="620" />
+                </WrapPanel>
+                <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsTraceRunning}" Height="8" />
+                <TextBlock Classes="caption" TextWrapping="Wrap">
+                  <Run Text="已记录 " /><Run Text="{Binding TraceInstructionCount}" /><Run Text=" 条 · 本地日志 " /><Run Text="{Binding TraceBytesWritten}" /><Run Text=" 字节" />
+                </TextBlock>
+              </StackPanel>
+            </ScrollViewer>
+
             <!-- Restore closed tabs -->
             <StackPanel Grid.Row="2" IsVisible="{Binding !HasOpenWorkspaceTabs}" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10">
               <TextBlock Text="所有编辑器标签都已关闭" Classes="heading" />
@@ -800,6 +939,8 @@
                 <Button Content="内存" Classes="soft" IsVisible="{Binding IsMemoryTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="memory" />
                 <Button Content="内存搜索" Classes="soft" IsVisible="{Binding IsMemorySearchTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="search" />
                 <Button Content="反编译" Classes="soft" IsVisible="{Binding IsBreakpointsTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="breakpoints" />
+                <Button Content="注入" Classes="soft" IsVisible="{Binding IsInjectTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="inject" />
+                <Button Content="Trace" Classes="soft" IsVisible="{Binding IsTraceTabClosed}" Command="{Binding OpenWorkspaceTabCommand}" CommandParameter="trace" />
               </WrapPanel>
             </Border>
           </Grid>

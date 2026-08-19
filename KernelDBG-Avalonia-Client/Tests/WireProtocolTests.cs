@@ -75,6 +75,43 @@ public sealed class WireProtocolTests
     }
 
     [Fact]
+    public async Task Idle_heartbeat_does_not_queue_behind_an_active_bridge_request()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            var request = await ReadFrameAsync(stream);
+            received.TrySetResult();
+            await release.Task;
+            await stream.WriteAsync(WireProtocol.Encode(request with
+            {
+                Status = 0,
+                Flags = FrameFlags.Response,
+                Payload = [],
+            }));
+        });
+
+        await using var bridge = new BridgeClient();
+        await bridge.ConnectAsync(port, TimeSpan.FromSeconds(2));
+        var active = bridge.RequestAsync(WireCommand.Ping, timeout: TimeSpan.FromSeconds(2));
+        await received.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        var heartbeat = await bridge.TryRequestIfIdleAsync(WireCommand.QueryProcess, timeout: TimeSpan.FromSeconds(2));
+
+        Assert.Null(heartbeat);
+        release.TrySetResult();
+        await active;
+        await server;
+        listener.Stop();
+    }
+
+    [Fact]
     public async Task Bridge_response_errors_do_not_close_client_connection()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);

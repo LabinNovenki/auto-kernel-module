@@ -67,7 +67,62 @@ internal sealed partial class AdbClient
     public async Task PushAsync(string serial, string localPath, string remotePath, CancellationToken cancellationToken = default)
     {
         ValidateSerial(serial); ValidateRemotePath(remotePath);
-        await RunAsync(["-s", serial, "push", localPath, remotePath], TimeSpan.FromSeconds(30), cancellationToken);
+        var length = new FileInfo(localPath).Length;
+        var timeout = TimeSpan.FromSeconds(Math.Clamp(30 + length / (2 * 1024 * 1024), 30, 1800));
+        try
+        {
+            await RunAsync(["-s", serial, "push", localPath, remotePath], timeout, cancellationToken);
+        }
+        catch
+        {
+            var temporaryPath = $"/data/local/tmp/.akdbg-upload-{Guid.NewGuid():N}";
+            ValidateRemotePath(temporaryPath);
+            try
+            {
+                await RunAsync(["-s", serial, "push", localPath, temporaryPath], timeout, cancellationToken);
+                await RunAsync(
+                    ["-s", serial, "shell", "su", "-c", QuoteRemote($"cp {temporaryPath} {remotePath} && chmod 0600 {remotePath}")],
+                    timeout,
+                    cancellationToken);
+            }
+            finally
+            {
+                try { await RunAsync(["-s", serial, "shell", "rm", "-f", temporaryPath], TimeSpan.FromSeconds(10), CancellationToken.None); } catch { }
+            }
+        }
+    }
+
+    public async Task<long?> GetRemoteAvailableBytesAsync(
+        string serial,
+        string remotePath,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateSerial(serial); ValidateRemotePath(remotePath);
+        var directory = remotePath.EndsWith('/')
+            ? remotePath.TrimEnd('/')
+            : remotePath[..remotePath.LastIndexOf('/')];
+        if (directory.Length == 0) directory = "/";
+        (string Stdout, string Stderr) result;
+        try
+        {
+            result = await RunAsync(
+                ["-s", serial, "shell", "df", "-Pk", directory],
+                TimeSpan.FromSeconds(10),
+                cancellationToken);
+        }
+        catch
+        {
+            result = await RunAsync(
+                ["-s", serial, "shell", "su", "-c", QuoteRemote($"df -Pk {directory}")],
+                TimeSpan.FromSeconds(10),
+                cancellationToken);
+        }
+        var lines = result.Stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length < 2) return null;
+        var fields = Regex.Split(lines[^1].Trim(), @"\s+");
+        return fields.Length >= 4 && long.TryParse(fields[3], out var availableKilobytes)
+            ? checked(availableKilobytes * 1024)
+            : null;
     }
 
     public async Task HardenRootFileAsync(string serial, string mode, string remotePath, CancellationToken cancellationToken = default)
@@ -104,6 +159,32 @@ internal sealed partial class AdbClient
         ValidateSerial(serial);
         if (!LaunchRegex().IsMatch(command)) throw new ArgumentException("Unsafe bridge launch command", nameof(command));
         await RunAsync(["-s", serial, "shell", "su", "-c", QuoteRemote(command)], TimeSpan.FromSeconds(15), cancellationToken);
+    }
+
+    public async Task<TargetLaunchResult> LaunchRootTargetAsync(string serial, string executable, IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)
+        => await LaunchRootTargetAsync(serial, executable, arguments, null, null, true, true, false,
+            "/data/local/tmp/akdbg-target.log", "/data/local/tmp/akdbg-target.log", cancellationToken).ConfigureAwait(false);
+
+    public async Task<TargetLaunchResult> LaunchRootTargetAsync(string serial, string executable, IReadOnlyList<string> arguments,
+        string? workingDirectory, IReadOnlyDictionary<string, string>? environment, bool useSetsid, bool useNohup,
+        bool cleanupExisting, string? stdoutPath, string? stderrPath, CancellationToken cancellationToken = default)
+    {
+        ValidateSerial(serial); ValidateLaunchPath(executable);
+        if (arguments.Any(argument => !TargetArgumentRegex().IsMatch(argument)))
+            throw new ArgumentException("Target arguments may contain only letters, digits, spaces and ._/:+=,-", nameof(arguments));
+        if (workingDirectory is not null) ValidateLaunchPath(workingDirectory);
+        if (environment?.Any(pair => !EnvironmentNameRegex().IsMatch(pair.Key) || !EnvironmentValueRegex().IsMatch(pair.Value)) == true)
+            throw new ArgumentException("Environment contains an unsafe name or value", nameof(environment));
+        stdoutPath ??= "/data/local/tmp/akdbg-target.stdout"; stderrPath ??= "/data/local/tmp/akdbg-target.stderr";
+        ValidateRemotePath(stdoutPath); ValidateRemotePath(stderrPath);
+        var argv = string.Join(' ', new[] { executable }.Concat(arguments));
+        var env = environment is null ? string.Empty : string.Join(' ', environment.OrderBy(pair => pair.Key).Select(pair => $"{pair.Key}={pair.Value}")) + " ";
+        var cleanup = cleanupExisting ? $"for p in $(pidof {Path.GetFileName(executable)} 2>/dev/null); do [ \"$(readlink /proc/$p/exe 2>/dev/null)\" = \"{executable}\" ] && kill -TERM $p 2>/dev/null || true; done; " : string.Empty;
+        var directory = workingDirectory is null ? string.Empty : $"cd {workingDirectory} && ";
+        var launcher = $"{(useSetsid ? "setsid " : string.Empty)}{(useNohup ? "nohup " : string.Empty)}{env}{argv}";
+        var command = $"{cleanup}{directory}{launcher} < /dev/null >{stdoutPath} 2>{stderrPath} & echo $!";
+        var result = await RunAsync(["-s", serial, "shell", "su", "-c", QuoteRemote(command)], TimeSpan.FromSeconds(15), cancellationToken);
+        return new TargetLaunchResult(int.TryParse(result.Stdout.Trim(), out var pid) ? pid : null, result.Stdout.Trim(), result.Stderr.Trim());
     }
 
     public async Task<int> ForwardAbstractAsync(string serial, string socketName, CancellationToken cancellationToken = default)
@@ -252,10 +333,15 @@ internal sealed partial class AdbClient
     }
     private static void ValidateSerial(string serial) { if (!SerialRegex().IsMatch(serial)) throw new ArgumentException("Invalid ADB device serial", nameof(serial)); }
     private static void ValidateRemotePath(string path) { if (!RemotePathRegex().IsMatch(path)) throw new ArgumentException("Unsafe Android temporary path", nameof(path)); }
+    private static void ValidateLaunchPath(string path) { if (!LaunchPathRegex().IsMatch(path)) throw new ArgumentException("Launch paths must be absolute paths below /data/local/tmp or /data/adb", nameof(path)); }
 
     [GeneratedRegex(@"^[A-Za-z0-9._:-]+$")] private static partial Regex SerialRegex();
     [GeneratedRegex(@"^[a-zA-Z0-9._-]+$")] private static partial Regex PropertyRegex();
     [GeneratedRegex(@"^/data/local/tmp/[A-Za-z0-9._-]+$")] private static partial Regex RemotePathRegex();
+    [GeneratedRegex(@"^/(?:data/local/tmp|data/adb)(?:/[A-Za-z0-9._-]+)*$")] private static partial Regex LaunchPathRegex();
+    [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]*$")] private static partial Regex EnvironmentNameRegex();
+    [GeneratedRegex(@"^[A-Za-z0-9 ._/:+=,@%{}\[\]-]*$")] private static partial Regex EnvironmentValueRegex();
     [GeneratedRegex(@"^kerneldbg_[a-f0-9]{16}$")] private static partial Regex SocketRegex();
     [GeneratedRegex(@"^/data/local/tmp/[A-Za-z0-9._/-]+(?: --[A-Za-z-]+ [A-Za-z0-9._/-]+)*$")] private static partial Regex LaunchRegex();
+    [GeneratedRegex(@"^[A-Za-z0-9 ._/:+=,-]+$")] private static partial Regex TargetArgumentRegex();
 }

@@ -1,5 +1,6 @@
 using KernelDBG.Avalonia.Client.Models;
 using KernelDBG.Avalonia.Client.Services;
+using KernelDBG.Avalonia.Client.ViewModels;
 
 namespace KernelDBG.Avalonia.Client.Tests;
 
@@ -100,6 +101,30 @@ public sealed class FormatterTests
         var line = Assert.Single(lines);
         Assert.Equal("0x0000000000001000", line.Address);
         Assert.Equal("nop", line.Mnemonic);
+    }
+
+    [Fact]
+    public async Task Trace_without_selected_elf_is_rejected_before_session_access()
+    {
+        var viewModel = new MainViewModel();
+        viewModel.TraceElfPath = "   ";
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(viewModel.StartTraceCoreAsync);
+
+        Assert.Contains("本地 AArch64 ELF", error.Message);
+        Assert.False(viewModel.IsTraceRunning);
+    }
+
+    [Fact]
+    public async Task Trace_with_missing_elf_is_rejected_before_session_access()
+    {
+        var viewModel = new MainViewModel();
+        viewModel.TraceElfPath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}.so");
+
+        var error = await Assert.ThrowsAsync<FileNotFoundException>(viewModel.StartTraceCoreAsync);
+
+        Assert.Contains("ELF 文件不存在", error.Message);
+        Assert.False(viewModel.IsTraceRunning);
     }
 
     [Theory]

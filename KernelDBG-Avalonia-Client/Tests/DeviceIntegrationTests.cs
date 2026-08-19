@@ -136,6 +136,85 @@ public sealed class DeviceIntegrationTests
     }
 
     [Fact]
+    public async Task Hybrid_trace_uses_runtime_context_and_commits_result_when_explicitly_enabled()
+    {
+        if (Environment.GetEnvironmentVariable("AKDBG_TRACE_SMOKE") != "1") return;
+        var bridge = Environment.GetEnvironmentVariable("AKDBG_BRIDGE_PATH")
+            ?? throw new InvalidOperationException("AKDBG_BRIDGE_PATH is required for device Trace testing");
+        var elfPath = Environment.GetEnvironmentVariable("AKDBG_TRACE_ELF")
+            ?? throw new InvalidOperationException("AKDBG_TRACE_ELF is required");
+        var pid = int.Parse(Environment.GetEnvironmentVariable("AKDBG_TARGET_PID")
+            ?? throw new InvalidOperationException("AKDBG_TARGET_PID is required"));
+        var address = ParseAddress("AKDBG_TARGET_ADDRESS");
+        var counterAddress = ParseAddress("AKDBG_TARGET_COUNTER");
+        var functionOffset = ParseAddress("AKDBG_TRACE_FUNCTION_OFFSET");
+        var functionSize = ParseAddress("AKDBG_TRACE_FUNCTION_SIZE");
+        var outputPath = Path.Combine(Path.GetTempPath(), $"akdbg-trace-{Guid.NewGuid():N}.log");
+
+        await using var session = await DebugSession.CreateAsync(bridge);
+        var hits = Channel.CreateUnbounded<BreakpointHit>();
+        session.BreakpointHit += hit => hits.Writer.TryWrite(hit);
+        var device = await RequireAuthorizedDeviceAsync(session);
+        await session.ConnectAsync(device.Serial);
+        var target = (await session.ListProcessesAsync(false)).Single(value => value.Pid == pid);
+        await session.OpenProcessAsync(target.Pid, target.StartTimeTicks);
+        var thread = (await session.ListThreadsAsync()).Single(value => value.Tid == pid);
+
+        uint? stopId = null;
+        try
+        {
+            var breakpoint = await session.SetThreadBreakpointAsync(
+                thread.Tid, thread.StartTimeTicks, address);
+            stopId = breakpoint.Id;
+            var hit = await ReadHitAsync(hits.Reader, breakpoint.Id, TimeSpan.FromSeconds(5));
+            Assert.True(hit.IsStopped);
+            await session.ClearBreakpointAsync(breakpoint.Id);
+
+            var beforeCounter = await session.ReadMemoryAsync(
+                counterAddress, sizeof(ulong), MemoryReadMethod.Kernel);
+            var service = new HybridTraceService(session);
+            var result = await service.RunAsync(
+                new HybridTraceRequest(
+                    "python", elfPath, outputPath, Path.GetFileName(elfPath),
+                    address - functionOffset, address, address + functionSize,
+                    100, ReadTraceState(hit)),
+                (_, _) => throw new InvalidOperationException("Controlled Trace function unexpectedly required a hardware barrier"),
+                null,
+                CancellationToken.None);
+
+            Assert.Equal(6, result.InstructionCount);
+            Assert.NotEmpty(result.Writes);
+            foreach (var write in result.Writes)
+            {
+                var current = await session.ReadMemoryAsync(write.Address, write.Data.Length, MemoryReadMethod.Kernel);
+                if (write.ExpectedData is not null)
+                    Assert.Equal(write.ExpectedData, current.Data);
+                await session.WriteMemoryAsync(write.Address, write.Data);
+            }
+            await session.ResumeStoppedWithRegistersAsync(
+                breakpoint.Id, thread.Tid, BreakpointResumeAction.Continue,
+                result.State.Registers, result.State.Pc, result.State.Sp, result.State.Pstate);
+            stopId = null;
+
+            var lines = await File.ReadAllLinesAsync(outputPath);
+            Assert.Equal(6, lines.Count(line => line.StartsWith("[", StringComparison.Ordinal)));
+            Assert.Contains(lines, line => line.Contains("mem_w=", StringComparison.Ordinal));
+            await Task.Delay(100);
+            var afterCounter = await session.ReadMemoryAsync(counterAddress, sizeof(ulong), MemoryReadMethod.Kernel);
+            Assert.True(BitConverter.ToUInt64(afterCounter.Data) > BitConverter.ToUInt64(beforeCounter.Data));
+        }
+        finally
+        {
+            if (stopId is { } stopped)
+            {
+                try { await session.ResumeBreakpointAsync(stopped, thread.Tid, BreakpointResumeAction.Continue); }
+                catch { }
+            }
+            try { File.Delete(outputPath); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task Exec_watch_stops_before_user_code_and_remains_debuggable_when_handoff_is_disabled()
     {
         if (Environment.GetEnvironmentVariable("AKDBG_EARLY_ATTACH_SMOKE") != "1") return;
@@ -281,6 +360,16 @@ public sealed class DeviceIntegrationTests
             : string.Join(", ", discovered.Select(value => $"{value.Serial}={value.StateText}"));
         throw new InvalidOperationException(
             $"No authorized ADB device is connected (discovered: {details}; AKDBG_ADB_PATH={Environment.GetEnvironmentVariable("AKDBG_ADB_PATH") ?? "auto"})");
+    }
+
+    private static TraceMachineState ReadTraceState(BreakpointHit hit)
+    {
+        var values = hit.GeneralRegisterRows.ToDictionary(
+            value => value.Name,
+            value => Convert.ToUInt64(value.Value[2..], 16),
+            StringComparer.OrdinalIgnoreCase);
+        var registers = Enumerable.Range(0, 31).Select(index => values[$"X{index}"]).ToArray();
+        return new TraceMachineState(registers, hit.Pc, hit.Sp, values["PSTATE"]);
     }
 
     private static ulong ParseAddress(string variable)

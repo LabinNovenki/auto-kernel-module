@@ -77,6 +77,12 @@ public sealed record BridgeInfo(
 
 public sealed record ConnectionInfo(AdbDevice Device, BridgeInfo Bridge, int LocalPort);
 
+public sealed record ConnectionDiagnostic(
+    DateTimeOffset OccurredAt, string Stage, string Message, string? ExceptionType,
+    string? BridgeLogTail, bool StopsInvalidated);
+
+public sealed record TargetLaunchResult(int? LauncherPid, string Stdout, string Stderr);
+
 public record ProcessSummary(
     int Pid, int Tgid, int ParentPid, uint Uid, ulong RssBytes, ulong StartTimeTicks,
     string State, string Name, string CommandLine)
@@ -95,7 +101,7 @@ public sealed record ProcessMetadata(
     ulong StartBrk, ulong Brk, ulong StartStack, string Executable, string SecurityContext)
     : ProcessSummary(Pid, Tgid, ParentPid, Uid, RssBytes, StartTimeTicks, State, Name, CommandLine);
 
-public sealed record ThreadInfo(int Tid, string State, string Name);
+public sealed record ThreadInfo(int Tid, ulong StartTimeTicks, string State, string Name);
 
 public sealed record MemoryRegion(
     ulong Start, ulong End, ulong Offset, ulong Inode, string Permissions, string Device, string Path)
@@ -182,6 +188,58 @@ public sealed record BreakpointHit(
 
 public sealed record MemoryReadResult(ulong Address, uint BytesRead, byte[] Data);
 public sealed record AddressInfo(ulong Address, bool Mapped, ulong VmaStart, ulong VmaEnd, ulong VmFlags);
+
+public enum TraceCaptureKind : uint { Absolute = 0, GpRegister = 1, Sp = 2, Pc = 3 }
+
+public sealed record TraceMemoryCapture(TraceCaptureKind Kind, ulong Address, uint RegIndex, long Offset, uint Before, uint After, uint Length);
+
+public sealed record TraceSessionConfig(
+    uint MaxEvents, uint MaxDurationMs, bool AutoContinue, bool StopOnProcessExit,
+    IReadOnlyList<int> Tids, IReadOnlyList<uint> BreakpointIds,
+    IReadOnlyList<TraceMemoryCapture> Memory, string OutputPath);
+
+public sealed record TraceSnapshot(
+    ulong Address, ulong VmaStart, ulong VmaEnd, uint Requested, uint BytesRead,
+    int Status, string Permissions, string Path, byte[] Data);
+
+public sealed record TraceEvent(
+    ulong Sequence, ulong TimestampNs, int Pid, int Tid, ulong ProcessStartTime,
+    uint BreakpointId, ulong Address, ulong Pc, ulong Sp, uint StopReason,
+    bool SequenceGap, IReadOnlyList<ulong> Registers, ulong Pstate,
+    IReadOnlyList<TraceSnapshot> Snapshots);
+
+public sealed record TraceSessionStatus(
+    bool Active, bool Complete, int EventCount, bool SequenceGap,
+    ulong FirstSequence, ulong LastSequence, string Reason);
+
+public sealed record TraceEventPage(int Total, int NextCursor, IReadOnlyList<TraceEvent> Events);
+
+/// <summary>
+/// Result of InjectLibraryAsync.  The caller should:
+///  1. Wait for BreakpointHit event with handle == BpHandle.
+///  2. Call ResumeWithRegsAsync(BpHandle, TrampolineEntry) to redirect the
+///     thread to the trampoline, which executes dlopen and resumes normally.
+///
+/// Known limitation: inject_fd creates a shmem file with SELinux label
+/// "tmpfs". On SELinux Enforcing systems the target process (untrusted_app)
+/// may be denied stat/read/execute on this file, causing dlopen to fail.
+/// Workaround: adb shell su -c setenforce 0  (set SELinux to Permissive).
+/// </summary>
+public sealed record LibraryInjectionResult(
+    ulong TrampolineVa,
+    ulong DlopenVa,
+    uint  BpHandle,
+    uint  InjectFd,
+    ulong LinkerBase,
+    bool  FromFd,
+    ulong TrampolineEntry,
+    uint  LogicalId)
+{
+    public string Summary =>
+        $"注入已调度：logical_id={LogicalId}，breakpoint handle={BpHandle}，trampoline=0x{TrampolineVa:X16}，" +
+        $"dlopen=0x{DlopenVa:X16}（{(FromFd ? "dlopen_from_fd" : "android_dlopen_ext")}），fd={InjectFd}\n" +
+        "⚠ 如 dlopen 失败（无 logcat 输出），请先执行：adb shell su -c setenforce 0";
+}
 
 public sealed record MemoryCell(
     ulong AddressValue,

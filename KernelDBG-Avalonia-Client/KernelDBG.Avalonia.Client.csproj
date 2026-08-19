@@ -12,7 +12,12 @@
     <Folder Include="Models\" />
     <AvaloniaResource Include="Assets\**" />
     <Compile Remove="Tests\**\*.cs" />
+    <Compile Remove="Mcp\**\*.cs" />
+    <Compile Remove="Mcp.Tests\**\*.cs" />
     <None Remove="Tests\**\*" />
+    <None Remove="Mcp\**\*" />
+    <None Remove="Mcp.Tests\**\*" />
+    <None Include="Tools\hybrid_trace_worker.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="resources\android\arm64-v8a\akdbg-bridge">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
@@ -21,6 +26,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="KernelDBG.Avalonia.Client.Tests" />
+    <InternalsVisibleTo Include="KernelDBG.Mcp.Server" />
+    <InternalsVisibleTo Include="KernelDBG.Mcp.Server.Tests" />
   </ItemGroup>
 
   <ItemGroup>

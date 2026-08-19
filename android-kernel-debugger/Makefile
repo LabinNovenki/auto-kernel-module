@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 
 obj-m := akdbg.o
-akdbg-y := src/main.o src/ioctl.o src/process.o src/breakpoint.o src/watch.o src/events.o src/symbols.o
+akdbg-y := src/main.o src/ioctl.o src/process.o src/inject.o src/breakpoint.o src/watch.o src/events.o src/symbols.o
 
 ccflags-y += -I$(src)/include -Wall
 

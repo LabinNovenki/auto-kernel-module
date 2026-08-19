@@ -19,6 +19,18 @@ typedef void (*akdbg_user_step_control_t)(struct task_struct *task);
 typedef void (*akdbg_step_hook_control_t)(struct step_hook *hook);
 typedef int (*akdbg_tracepoint_probe_control_t)(struct tracepoint *tracepoint,
 	void *probe, void *data);
+/* get_unused_fd_flags is exported (T) and CFI-safe; alloc_fd is not. */
+typedef int (*akdbg_get_unused_fd_t)(unsigned int flags);
+typedef struct file *(*akdbg_filp_open_t)(const char *filename, int flags,
+					  umode_t mode);
+typedef int (*akdbg_filp_close_t)(struct file *filp, fl_owner_t id);
+typedef ssize_t (*akdbg_kernel_read_t)(struct file *file, void *buf,
+				       size_t count, loff_t *pos);
+typedef ssize_t (*akdbg_kernel_write_t)(struct file *file, const void *buf,
+					size_t count, loff_t *pos);
+typedef struct file *(*akdbg_shmem_file_setup_t)(const char *name,
+						  loff_t size,
+						  unsigned long flags);
 
 static akdbg_register_user_hw_breakpoint_t register_task_bp;
 static akdbg_unregister_hw_breakpoint_t unregister_task_bp;
@@ -31,6 +43,12 @@ static akdbg_step_hook_control_t register_step_hook;
 static akdbg_step_hook_control_t unregister_step_hook;
 static akdbg_tracepoint_probe_control_t register_tracepoint_probe;
 static akdbg_tracepoint_probe_control_t unregister_tracepoint_probe;
+static akdbg_get_unused_fd_t do_get_unused_fd;
+static akdbg_filp_open_t do_filp_open_sym;
+static akdbg_filp_close_t do_filp_close_sym;
+static akdbg_kernel_read_t do_kernel_read;
+static akdbg_kernel_write_t do_kernel_write;
+static akdbg_shmem_file_setup_t do_shmem_file_setup;
 static akdbg_kallsyms_lookup_name_t lookup_symbol;
 
 static unsigned long akdbg_find_kallsyms_lookup_name(void)
@@ -78,6 +96,14 @@ int akdbg_symbols_init(void)
 		lookup("tracepoint_probe_register");
 	unregister_tracepoint_probe = (akdbg_tracepoint_probe_control_t)
 		lookup("tracepoint_probe_unregister");
+	/* get_unused_fd_flags is a GKI-exported symbol (T), CFI-safe. */
+	do_get_unused_fd = (akdbg_get_unused_fd_t)lookup("get_unused_fd_flags");
+	/* filp_open/close and kernel_read/write are also GKI-restricted. */
+	do_filp_open_sym  = (akdbg_filp_open_t)lookup("filp_open");
+	do_filp_close_sym = (akdbg_filp_close_t)lookup("filp_close");
+	do_kernel_read    = (akdbg_kernel_read_t)lookup("kernel_read");
+	do_kernel_write   = (akdbg_kernel_write_t)lookup("kernel_write");
+	do_shmem_file_setup = (akdbg_shmem_file_setup_t)lookup("shmem_file_setup");
 	if (!register_task_bp || !unregister_task_bp || !disable_event_local ||
 	    !enable_event || !add_task_work || !enable_user_step ||
 	    !disable_user_step || !register_step_hook || !unregister_step_hook ||
@@ -184,4 +210,50 @@ void akdbg_unregister_user_step_hook(struct step_hook *hook)
 {
 	if (unregister_step_hook)
 		unregister_step_hook(hook);
+}
+
+int akdbg_alloc_fd(unsigned int start, unsigned int end, unsigned int flags)
+{
+	(void)start; (void)end;
+	if (!do_get_unused_fd)
+		return -ENOSYS;
+	return do_get_unused_fd(flags);
+}
+
+struct file *akdbg_filp_open(const char *path, int flags, umode_t mode)
+{
+	if (!do_filp_open_sym)
+		return ERR_PTR(-ENOSYS);
+	return do_filp_open_sym(path, flags, mode);
+}
+
+int akdbg_filp_close(struct file *filp)
+{
+	if (!do_filp_close_sym)
+		return -ENOSYS;
+	return do_filp_close_sym(filp, NULL);
+}
+
+ssize_t akdbg_kernel_read(struct file *file, void *buf, size_t count,
+			   loff_t *pos)
+{
+	if (!do_kernel_read)
+		return -ENOSYS;
+	return do_kernel_read(file, buf, count, pos);
+}
+
+ssize_t akdbg_kernel_write(struct file *file, const void *buf, size_t count,
+			    loff_t *pos)
+{
+	if (!do_kernel_write)
+		return -ENOSYS;
+	return do_kernel_write(file, buf, count, pos);
+}
+
+struct file *akdbg_shmem_file_setup(const char *name, loff_t size,
+				     unsigned long flags)
+{
+	if (!do_shmem_file_setup)
+		return ERR_PTR(-ENOSYS);
+	return do_shmem_file_setup(name, size, flags);
 }

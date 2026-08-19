@@ -41,17 +41,40 @@ internal sealed class BridgeClient : IAsyncDisposable
     }
 
     public async Task<byte[]> RequestAsync(WireCommand command, byte[]? payload = null, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+        => await RequestCoreAsync(command, payload, timeout, false, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("A required bridge request was not sent");
+
+    public Task<byte[]?> TryRequestIfIdleAsync(
+        WireCommand command,
+        byte[]? payload = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+        => RequestCoreAsync(command, payload, timeout, true, cancellationToken);
+
+    private async Task<byte[]?> RequestCoreAsync(
+        WireCommand command,
+        byte[]? payload,
+        TimeSpan? timeout,
+        bool requireIdle,
+        CancellationToken cancellationToken)
     {
         var stream = _stream ?? throw new InvalidOperationException("Android debug bridge is not connected");
         if (Volatile.Read(ref _closed) != 0) throw new IOException("Android debug bridge is closed");
-        var id = AllocateRequestId();
-        var completion = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_pending.TryAdd(id, new Pending(command, completion))) throw new InvalidOperationException("Duplicate bridge request id");
-        var bytes = WireProtocol.Encode(new WireFrame(command, id, 0, 0, 0, payload ?? []));
+        uint id = 0;
+        TaskCompletionSource<byte[]>? completion = null;
         try
         {
             await _writeLock.WaitAsync(cancellationToken);
-            try { await stream.WriteAsync(bytes, cancellationToken); await stream.FlushAsync(cancellationToken); }
+            try
+            {
+                if (requireIdle && !_pending.IsEmpty) return null;
+                id = AllocateRequestId();
+                completion = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (!_pending.TryAdd(id, new Pending(command, completion))) throw new InvalidOperationException("Duplicate bridge request id");
+                var bytes = WireProtocol.Encode(new WireFrame(command, id, 0, 0, 0, payload ?? []));
+                await stream.WriteAsync(bytes, cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+            }
             finally { _writeLock.Release(); }
             return await completion.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(10), cancellationToken);
         }
@@ -67,7 +90,10 @@ internal sealed class BridgeClient : IAsyncDisposable
         {
             Fail(error, error); throw;
         }
-        finally { _pending.TryRemove(id, out _); }
+        finally
+        {
+            if (id != 0) _pending.TryRemove(id, out _);
+        }
     }
 
     private async Task ReceiveLoopAsync(CancellationToken cancellationToken)

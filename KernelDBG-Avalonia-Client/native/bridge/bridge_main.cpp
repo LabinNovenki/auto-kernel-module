@@ -2,6 +2,7 @@
 #include "include/bridge_protocol.h"
 
 #include <dirent.h>
+#include <elf.h>
 #include <endian.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -256,6 +257,337 @@ std::string read_link(const std::string& path) {
     return std::string(buffer.data(), static_cast<std::size_t>(size));
 }
 
+// ---------------------------------------------------------------------------
+// Trampoline + __loader_dlopen_from_fd support
+// ---------------------------------------------------------------------------
+
+// Locate __loader_dlopen_from_fd in the target process's linker64.
+// Signature: void* __loader_dlopen_from_fd(int fd, const char* filename,
+//                                          int flags, const void* caller_addr)
+// Falls back to __loader_dlopen(filename, flags, caller_addr) if not found.
+struct DlopenInfo {
+    std::uint64_t func_va;      // runtime VA in target process
+    std::uint64_t linker_base;  // linker64 load base (used as caller_addr)
+    bool from_fd;               // true = dlopen_from_fd, false = dlopen
+};
+
+static std::string read_elf_file(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return {}; }
+    const std::size_t sz = static_cast<std::size_t>(st.st_size);
+    std::string buf(sz, '\0');
+    ssize_t rd = read(fd, buf.data(), sz);
+    close(fd);
+    if (rd < 0 || static_cast<std::size_t>(rd) != sz) return {};
+    return buf;
+}
+
+static bool resolve_dlopen_info(pid_t pid, DlopenInfo* out) {
+    // Scan /proc/<pid>/maps for linker64 rx segment
+    std::string linker_path;
+    std::uint64_t map_base = 0;
+    {
+        std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+        std::string line;
+        while (std::getline(maps, line)) {
+            if (line.find("linker64") == std::string::npos) continue;
+            if (line.find("r-xp") == std::string::npos &&
+                line.find("r--p") == std::string::npos) continue;
+            std::istringstream ss(line);
+            std::string range, perms, offset_s, dev, ino;
+            if (!(ss >> range >> perms >> offset_s >> dev >> ino)) continue;
+            const auto dash = range.find('-');
+            if (dash == std::string::npos) continue;
+            try { map_base = std::stoull(range.substr(0, dash), nullptr, 16); }
+            catch (...) { continue; }
+            std::string path_tok;
+            std::getline(ss, path_tok);
+            linker_path = trim(path_tok);
+            break;
+        }
+    }
+    if (linker_path.empty() || map_base == 0) return false;
+
+    const std::string elf = read_elf_file(linker_path);
+    if (elf.size() < sizeof(Elf64_Ehdr)) return false;
+    const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(elf.data());
+    if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64) return false;
+
+    // Compute load_bias from the first PT_LOAD segment (p_vaddr is typically 0
+    // for PIE / ET_DYN binaries).  We must NOT use the rx (executable) PT_LOAD
+    // here because maps gives us map_base as the address of the first segment
+    // (offset=0, vaddr=0), not the rx segment.  Using rx vaddr would subtract
+    // too much and land func_va in the wrong location (e.g. .eh_frame).
+    std::uint64_t load_bias = map_base; // default: first PT_LOAD has vaddr==0
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+        const std::size_t off = ehdr->e_phoff + i * ehdr->e_phentsize;
+        if (off + sizeof(Elf64_Phdr) > elf.size()) break;
+        const auto* ph = reinterpret_cast<const Elf64_Phdr*>(elf.data() + off);
+        if (ph->p_type == PT_LOAD) {
+            load_bias = map_base - ph->p_vaddr;
+            break; // first PT_LOAD, vaddr is smallest
+        }
+    }
+
+    // Parse PT_DYNAMIC to find DT_SYMTAB, DT_STRTAB, DT_STRSZ, and symbol count
+    // via DT_HASH or DT_GNU_HASH.  We intentionally avoid section headers because
+    // stripped Android system binaries (linker64, libdl.so) have e_shnum == 0.
+    std::uint64_t dt_symtab  = 0; // file offset of .dynsym
+    std::uint64_t dt_strtab  = 0; // file offset of .dynstr
+    std::uint64_t dt_strsz   = 0;
+    std::uint64_t dt_hash    = 0; // SysV hash offset (gives nchain = sym count)
+    std::uint64_t dt_gnuhash = 0; // GNU hash offset  (chain gives upper bound)
+
+    // Helper: convert a runtime VA to a file offset using PT_LOAD segments.
+    auto va_to_off = [&](std::uint64_t va) -> std::size_t {
+        for (int i = 0; i < ehdr->e_phnum; ++i) {
+            const std::size_t poff = ehdr->e_phoff + i * ehdr->e_phentsize;
+            if (poff + sizeof(Elf64_Phdr) > elf.size()) break;
+            const auto* ph = reinterpret_cast<const Elf64_Phdr*>(elf.data() + poff);
+            if (ph->p_type != PT_LOAD) continue;
+            const std::uint64_t seg_va  = load_bias != 0 ? ph->p_vaddr : ph->p_vaddr;
+            // For a file-relative ELF the virtual address IS the file offset
+            // when load_bias == 0.  In the general case use:
+            //   file_off = p_offset + (va - p_vaddr)
+            if (va < ph->p_vaddr || va >= ph->p_vaddr + ph->p_filesz) continue;
+            (void)seg_va;
+            return static_cast<std::size_t>(ph->p_offset + (va - ph->p_vaddr));
+        }
+        return elf.size(); // sentinel: not found
+    };
+
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+        const std::size_t poff = ehdr->e_phoff + i * ehdr->e_phentsize;
+        if (poff + sizeof(Elf64_Phdr) > elf.size()) break;
+        const auto* ph = reinterpret_cast<const Elf64_Phdr*>(elf.data() + poff);
+        if (ph->p_type != PT_DYNAMIC) continue;
+        const std::size_t dyn_off = static_cast<std::size_t>(ph->p_offset);
+        const std::size_t dyn_end = dyn_off + static_cast<std::size_t>(ph->p_filesz);
+        if (dyn_end > elf.size()) break;
+        for (std::size_t pos = dyn_off; pos + sizeof(Elf64_Dyn) <= dyn_end; pos += sizeof(Elf64_Dyn)) {
+            const auto* dyn = reinterpret_cast<const Elf64_Dyn*>(elf.data() + pos);
+            if (dyn->d_tag == DT_NULL) break;
+            switch (dyn->d_tag) {
+                case DT_SYMTAB:   dt_symtab  = dyn->d_un.d_ptr; break;
+                case DT_STRTAB:   dt_strtab  = dyn->d_un.d_ptr; break;
+                case DT_STRSZ:    dt_strsz   = dyn->d_un.d_val; break;
+                case DT_HASH:     dt_hash    = dyn->d_un.d_ptr; break;
+                case DT_GNU_HASH: dt_gnuhash = dyn->d_un.d_ptr; break;
+                default: break;
+            }
+        }
+        break;
+    }
+    if (dt_symtab == 0 || dt_strtab == 0 || dt_strsz == 0) return false;
+
+    const std::size_t symtab_off = va_to_off(dt_symtab);
+    const std::size_t strtab_off = va_to_off(dt_strtab);
+    if (symtab_off >= elf.size() || strtab_off >= elf.size()) return false;
+
+    const char* strtab = elf.data() + strtab_off;
+    const std::size_t strsz = static_cast<std::size_t>(dt_strsz);
+    if (strtab_off + strsz > elf.size()) return false;
+
+    // Determine symbol count from DT_HASH (nchain field) or DT_GNU_HASH.
+    std::size_t sym_count = 0;
+    if (dt_hash != 0) {
+        const std::size_t hash_off = va_to_off(dt_hash);
+        // SysV hash: Elf32_Word nbucket, nchain, bucket[nbucket], chain[nchain]
+        if (hash_off + 8 <= elf.size()) {
+            std::uint32_t nchain = 0;
+            std::memcpy(&nchain, elf.data() + hash_off + 4, 4);
+            sym_count = nchain;
+        }
+    }
+    if (sym_count == 0 && dt_gnuhash != 0) {
+        // GNU hash doesn't directly encode nchain.  Use a safe upper bound;
+        // the loop below exits early whenever symtab_off + i*sizeof goes out of range.
+        sym_count = 8192;
+    }
+    if (sym_count == 0) sym_count = 4096; // fallback
+
+    // Search for __loader_dlopen_from_fd first, then __loader_dlopen / android_dlopen_ext
+    std::uint64_t va_from_fd = 0, va_plain = 0, va_dlopen_ext = 0;
+    for (std::size_t i = 0; i < sym_count; ++i) {
+        const std::size_t off = symtab_off + i * sizeof(Elf64_Sym);
+        if (off + sizeof(Elf64_Sym) > elf.size()) break;
+        const auto* sym = reinterpret_cast<const Elf64_Sym*>(elf.data() + off);
+        if (sym->st_name == 0 || sym->st_name >= strsz || sym->st_value == 0) continue;
+        const char* name = strtab + sym->st_name;
+        if (std::strcmp(name, "__loader_dlopen_from_fd") == 0)
+            va_from_fd = load_bias + sym->st_value;
+        else if (std::strcmp(name, "__loader_dlopen") == 0)
+            va_plain = load_bias + sym->st_value;
+        else if (std::strcmp(name, "android_dlopen_ext") == 0)
+            va_dlopen_ext = load_bias + sym->st_value;
+    }
+
+    if (va_from_fd != 0) {
+        out->func_va     = va_from_fd;
+        out->linker_base = map_base;
+        out->from_fd     = true;
+        return true;
+    }
+    if (va_plain != 0) {
+        out->func_va     = va_plain;
+        out->linker_base = map_base;
+        out->from_fd     = false;
+        return true;
+    }
+    if (va_dlopen_ext != 0) {
+        out->func_va     = va_dlopen_ext;
+        out->linker_base = map_base;
+        out->from_fd     = false;
+        return true;
+    }
+    return false;
+}
+
+// Build a 4 KB ARM64 trampoline page to be mmap-injected into the target.
+//
+// Layout:
+//   0x000  saved_pc      (8 B)  – original thread PC to return to
+//   0x008  func_va       (8 B)  – __loader_dlopen_from_fd or __loader_dlopen VA
+//   0x010  fd_path_va    (8 B)  – VA of "/proc/self/fd/<N>\0" string in page
+//   0x018  filename_va   (8 B)  – same as fd_path_va (arg1 of dlopen_from_fd)
+//   0x020  rtld_now      (8 B)  – RTLD_NOW = 2
+//   0x028  linker_base   (8 B)  – caller_addr for dlopen
+//   0x030  inject_fd     (8 B)  – fd number as uint64
+//   0x038  pad[1]        (8 B)
+//   0x040  fd_path_str   (24 B) – "/proc/self/fd/NNNN\0"
+//   0x100  ARM64 code
+//
+// Trampoline (dlopen_from_fd variant):
+//   Save x0-x4, x18, x29, x30 on stack
+//   x0 = fd, x1 = fd_path_va, x2 = RTLD_NOW, x3 = linker_base (caller_addr)
+//   blr func_va
+//   Restore registers
+//   ldr x9, [page_base, #saved_pc_offset]
+//   br  x9
+static constexpr std::size_t kTrampolinePageSize = 4096;
+static constexpr std::uint64_t kOffSavedPc   = 0x000;
+static constexpr std::uint64_t kOffFuncVa    = 0x008;
+static constexpr std::uint64_t kOffFdPathVa  = 0x010;
+static constexpr std::uint64_t kOffFilename  = 0x018;
+static constexpr std::uint64_t kOffRtldNow   = 0x020;
+static constexpr std::uint64_t kOffLinkerBase= 0x028;
+static constexpr std::uint64_t kOffInjectFd  = 0x030;
+static constexpr std::uint64_t kOffFdPathStr = 0x040;
+static constexpr std::uint64_t kCodeStart    = 0x100;
+
+std::vector<std::uint8_t> build_trampoline_page(
+    std::uint64_t page_va,
+    std::uint64_t saved_pc,
+    const DlopenInfo& dli,
+    int inject_fd)
+{
+    std::vector<std::uint8_t> page(kTrampolinePageSize, 0);
+
+    auto w64 = [&](std::size_t off, std::uint64_t v) {
+        std::memcpy(page.data() + off, &v, 8);
+    };
+    auto w32 = [&](std::size_t off, std::uint32_t v) {
+        std::memcpy(page.data() + off, &v, 4);
+    };
+
+    // Build "/proc/self/fd/<N>\0" string
+    char fd_path[24]{};
+    std::snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", inject_fd);
+
+    // Data
+    w64(kOffSavedPc,    saved_pc);
+    w64(kOffFuncVa,     dli.func_va);
+    w64(kOffFdPathVa,   page_va + kOffFdPathStr);
+    w64(kOffFilename,   page_va + kOffFdPathStr);
+    w64(kOffRtldNow,    2ULL);
+    w64(kOffLinkerBase, dli.linker_base);
+    w64(kOffInjectFd,   static_cast<std::uint64_t>(inject_fd));
+    std::memcpy(page.data() + kOffFdPathStr, fd_path, std::strlen(fd_path) + 1);
+
+    // ARM64 instruction helpers
+    auto movz = [](int xd, std::uint64_t imm, int sh) -> std::uint32_t {
+        return 0xD2800000U | ((sh/16&3)<<21) | ((imm&0xFFFF)<<5) | (xd&31);
+    };
+    auto movk = [](int xd, std::uint64_t imm, int sh) -> std::uint32_t {
+        return 0xF2800000U | ((sh/16&3)<<21) | ((imm&0xFFFF)<<5) | (xd&31);
+    };
+    // STP xt1, xt2, [sp, #imm*8]!   (pre-index; imm is signed 7-bit)
+    auto stp_pre = [](int t1, int t2, int imm7) -> std::uint32_t {
+        return 0xA9800000U | ((imm7&0x7F)<<15) | ((t2&31)<<10) | (31<<5) | (t1&31);
+    };
+    // LDP xt1, xt2, [sp], #imm*8    (post-index)
+    auto ldp_post = [](int t1, int t2, int imm7) -> std::uint32_t {
+        return 0xA8C00000U | ((imm7&0x7F)<<15) | ((t2&31)<<10) | (31<<5) | (t1&31);
+    };
+    // LDR x<d>, [x<b>, #imm12*8]
+    auto ldr64 = [](int xd, int xb, int imm12) -> std::uint32_t {
+        return 0xF9400000U | ((imm12&0xFFF)<<10) | ((xb&31)<<5) | (xd&31);
+    };
+    auto blr64 = [](int xn) -> std::uint32_t { return 0xD63F0000U | ((xn&31)<<5); };
+    auto br64  = [](int xn) -> std::uint32_t { return 0xD61F0000U | ((xn&31)<<5); };
+
+    // Emit helper: load page_va into x9 via MOVZ/MOVK
+    auto emit_load_page = [&](std::size_t& off) {
+        w32(off, movz(9, (page_va>>0)&0xFFFF,  0)); off+=4;
+        w32(off, movk(9, (page_va>>16)&0xFFFF,16)); off+=4;
+        w32(off, movk(9, (page_va>>32)&0xFFFF,32)); off+=4;
+        w32(off, movk(9, (page_va>>48)&0xFFFF,48)); off+=4;
+    };
+
+    std::size_t off = kCodeStart;
+
+    // Save x0-x3, x18, x29, x30 (4 pairs = 64 bytes)
+    w32(off, stp_pre( 0,  1, -2)); off+=4;
+    w32(off, stp_pre( 2,  3, -2)); off+=4;
+    w32(off, stp_pre(18, 29, -2)); off+=4;
+    w32(off, stp_pre(30, 30, -2)); off+=4;   // save x30 (LR) twice for alignment
+
+    // Load page_va → x9
+    emit_load_page(off);
+
+    if (dli.from_fd) {
+        // __loader_dlopen_from_fd(int fd, const char* filename, int flags, const void* caller)
+        // x0 = fd (int, from kOffInjectFd)
+        w32(off, ldr64(0, 9, static_cast<int>(kOffInjectFd  /8))); off+=4;
+        // x1 = filename (fd_path_va)
+        w32(off, ldr64(1, 9, static_cast<int>(kOffFilename  /8))); off+=4;
+        // x2 = RTLD_NOW
+        w32(off, ldr64(2, 9, static_cast<int>(kOffRtldNow   /8))); off+=4;
+        // x3 = caller_addr (linker_base)
+        w32(off, ldr64(3, 9, static_cast<int>(kOffLinkerBase/8))); off+=4;
+    } else {
+        // __loader_dlopen(const char* filename, int flags, const void* caller)
+        // x0 = filename (fd_path_va - "/proc/self/fd/<N>")
+        w32(off, ldr64(0, 9, static_cast<int>(kOffFdPathVa  /8))); off+=4;
+        // x1 = RTLD_NOW
+        w32(off, ldr64(1, 9, static_cast<int>(kOffRtldNow   /8))); off+=4;
+        // x2 = caller_addr
+        w32(off, ldr64(2, 9, static_cast<int>(kOffLinkerBase/8))); off+=4;
+    }
+
+    // x10 = func_va, BLR x10
+    w32(off, ldr64(10, 9, static_cast<int>(kOffFuncVa/8))); off+=4;
+    w32(off, blr64(10)); off+=4;
+
+    // Reload x9 = page_va (dlopen may have clobbered it)
+    emit_load_page(off);
+
+    // Restore registers
+    w32(off, ldp_post(30, 30,  2)); off+=4;
+    w32(off, ldp_post(18, 29,  2)); off+=4;
+    w32(off, ldp_post( 2,  3,  2)); off+=4;
+    w32(off, ldp_post( 0,  1,  2)); off+=4;
+
+    // Jump back to saved_pc
+    w32(off, ldr64(9, 9, static_cast<int>(kOffSavedPc/8))); off+=4;
+    w32(off, br64(9)); off+=4;
+
+    return page;
+}
+
 bool numeric_name(const char* value) {
     if (!value || !*value) return false;
     for (const char* cursor = value; *cursor; ++cursor) {
@@ -378,6 +710,49 @@ std::vector<pid_t> list_task_ids(pid_t pid) {
     return tids;
 }
 
+struct MapRegion {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::string permissions;
+    std::string path;
+};
+
+std::vector<MapRegion> read_maps(pid_t pid) {
+    std::vector<MapRegion> regions;
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    if (!maps) return regions;
+    std::string line;
+    while (std::getline(maps, line)) {
+        std::istringstream stream(line);
+        std::string range, permissions, offset, device, inode;
+        if (!(stream >> range >> permissions >> offset >> device >> inode)) continue;
+        const std::size_t separator = range.find('-');
+        if (separator == std::string::npos) continue;
+        std::string mapped_path;
+        std::getline(stream, mapped_path);
+        try {
+            regions.push_back({
+                std::stoull(range.substr(0, separator), nullptr, 16),
+                std::stoull(range.substr(separator + 1), nullptr, 16),
+                permissions,
+                trim(mapped_path),
+            });
+        } catch (...) {}
+    }
+    return regions;
+}
+
+std::string hex_encode(const std::vector<std::uint8_t>& data) {
+    static const char digits[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(data.size() * 2);
+    for (const std::uint8_t byte : data) {
+        result.push_back(digits[byte >> 4]);
+        result.push_back(digits[byte & 0x0f]);
+    }
+    return result;
+}
+
 struct BreakpointRecord {
     std::uint32_t id = 0;
     std::uint64_t address = 0;
@@ -398,6 +773,69 @@ struct WatchRecord {
     bool matched = false;
     pid_t matched_pid = -1;
     pid_t matched_tid = -1;
+};
+
+// A single memory region captured at a breakpoint stop. Data is retained in
+// memory and only serialized on demand so that a long session cannot exhaust
+// the bridge by shipping base64 snapshots for every single event.
+struct TraceSnapshot {
+    std::uint64_t address = 0;
+    std::uint64_t vma_start = 0;
+    std::uint64_t vma_end = 0;
+    std::string permissions;
+    std::string path;
+    std::uint32_t requested = 0;
+    std::uint32_t bytes_read = 0;
+    std::int32_t status = 0;
+    std::vector<std::uint8_t> data;
+};
+
+struct TraceEventRecord {
+    std::uint64_t sequence = 0;
+    std::uint64_t timestamp_ns = 0;
+    pid_t pid = 0;
+    pid_t tid = 0;
+    std::uint64_t process_start_time = 0;
+    std::uint32_t breakpoint_id = 0;
+    std::uint64_t address = 0;
+    std::uint64_t pc = 0;
+    std::uint64_t sp = 0;
+    std::uint32_t stop_reason = 0;
+    bool sequence_gap = false;
+    std::uint64_t regs[AKDBG_GP_REG_COUNT]{};
+    std::uint64_t pstate = 0;
+    std::vector<TraceSnapshot> snapshots;
+};
+
+struct TraceMemoryCapture {
+    enum class Kind : std::uint32_t { Absolute = 0, GpRegister = 1, Sp = 2, Pc = 3 };
+    Kind kind = Kind::Absolute;
+    std::uint64_t address = 0;
+    std::uint32_t reg_index = 0;
+    std::int64_t offset = 0;
+    std::uint32_t before = 0;
+    std::uint32_t after = 0;
+    std::uint32_t length = 0;
+};
+
+struct TraceSessionState {
+    bool active = false;
+    bool complete = false;
+    bool auto_continue = true;
+    bool stop_on_process_exit = true;
+    std::uint32_t max_events = 1000;
+    std::uint32_t max_duration_ms = 30000;
+    std::uint64_t first_sequence = 0;
+    std::uint64_t last_sequence = 0;
+    std::uint64_t expected_sequence = 0;
+    std::string reason;
+    std::string output_path;
+    std::vector<pid_t> tids;
+    std::vector<std::uint32_t> breakpoint_ids;
+    std::vector<TraceMemoryCapture> memory;
+    std::vector<TraceEventRecord> events;
+    std::size_t consumed = 0;
+    std::chrono::steady_clock::time_point started_at;
 };
 
 class BridgeSession {
@@ -510,6 +948,38 @@ private:
                 case Command::ListWatches:
                     reader.done();
                     handle_list_watches(frame.header);
+                    break;
+                case Command::WriteMemory:
+                    handle_write_memory(frame.header, reader);
+                    break;
+                case Command::InjectLibrary:
+                    handle_inject_library(frame.header, reader);
+                    break;
+                case Command::ResumeWithRegs:
+                    handle_resume_with_regs(frame.header, reader);
+                    break;
+                case Command::SetThreadBreakpoint:
+                    handle_set_thread_breakpoint(frame.header, reader);
+                    break;
+                case Command::ResumeStoppedWithRegs:
+                    handle_resume_stopped_with_regs(frame.header, reader);
+                    break;
+                case Command::StartTraceSession:
+                    handle_start_trace_session(frame.header, reader);
+                    break;
+                case Command::TraceSessionStatus:
+                    reader.done();
+                    handle_trace_session_status(frame.header);
+                    break;
+                case Command::TraceSessionEvents:
+                    handle_trace_session_events(frame.header, reader);
+                    break;
+                case Command::TraceSessionStop:
+                    reader.done();
+                    handle_trace_session_stop(frame.header);
+                    break;
+                case Command::TraceSessionExport:
+                    handle_trace_session_export(frame.header, reader);
                     break;
                 default:
                     send_error(frame.header, -ENOTSUP, "unsupported bridge command");
@@ -639,6 +1109,7 @@ private:
         const auto tids = list_task_ids(selected_pid_);
         struct ThreadRecord {
             pid_t tid;
+            std::uint64_t start_time_ticks;
             std::string state;
             std::string name;
         };
@@ -646,7 +1117,7 @@ private:
         for (pid_t tid : tids) {
             const auto thread = read_process_summary(tid);
             if (!thread || thread->tgid != selected_pid_) continue;
-            threads.push_back({tid, thread->state, thread->name});
+            threads.push_back({tid, thread->start_time_ticks, thread->state, thread->name});
         }
         if (!selected_summary()) {
             send_error(header, -ESTALE, "selected process identity changed while listing threads");
@@ -656,6 +1127,7 @@ private:
         response.u32(static_cast<std::uint32_t>(threads.size()));
         for (const auto& thread : threads) {
             response.i32(thread.tid);
+            response.u64(thread.start_time_ticks);
             response.string(thread.state);
             response.string(thread.name);
         }
@@ -849,12 +1321,10 @@ private:
         send_response(header, 0, response);
     }
 
-    void handle_set_breakpoint(const FrameHeader& header, Reader& reader) {
-        const std::uint64_t address = reader.u64();
-        const std::uint32_t type = reader.u32();
-        const std::uint32_t length = reader.u32();
-        const bool all_threads = reader.u32() != 0;
-        reader.done();
+    void install_breakpoint(const FrameHeader& header, std::uint64_t address,
+                            std::uint32_t type, std::uint32_t length,
+                            bool all_threads, std::vector<pid_t> tids,
+                            std::optional<std::uint64_t> expected_thread_start = std::nullopt) {
         if (!selected_summary()) {
             send_error(header, -ESRCH, "selected process exited or PID was reused");
             return;
@@ -864,7 +1334,6 @@ private:
             send_error(header, -EINVAL, "invalid hardware breakpoint parameters");
             return;
         }
-        std::vector<pid_t> tids = all_threads ? list_task_ids(selected_pid_) : std::vector<pid_t>{selected_pid_};
         if (tids.empty()) {
             send_error(header, -ESRCH, "process has no available threads");
             return;
@@ -882,7 +1351,8 @@ private:
             record.all_threads = all_threads;
             for (pid_t tid : tids) {
                 const auto before = read_process_summary(tid);
-                if (!before || before->tgid != selected_pid_ || !selected_summary()) {
+                if (!before || before->tgid != selected_pid_ || !selected_summary() ||
+                    (expected_thread_start && before->start_time_ticks != *expected_thread_start)) {
                     failure = -ESTALE;
                     break;
                 }
@@ -900,7 +1370,9 @@ private:
                 handle_to_logical_[request.handle] = record.id;
                 const auto after = read_process_summary(tid);
                 if (!after || after->tgid != selected_pid_ ||
-                    after->start_time_ticks != before->start_time_ticks || !selected_summary()) {
+                    after->start_time_ticks != before->start_time_ticks ||
+                    (expected_thread_start && after->start_time_ticks != *expected_thread_start) ||
+                    !selected_summary()) {
                     failure = -ESTALE;
                     break;
                 }
@@ -925,6 +1397,40 @@ private:
         Writer response;
         write_breakpoint(response, record);
         send_response(header, 0, response);
+    }
+
+    void handle_set_breakpoint(const FrameHeader& header, Reader& reader) {
+        const std::uint64_t address = reader.u64();
+        const std::uint32_t type = reader.u32();
+        const std::uint32_t length = reader.u32();
+        const bool all_threads = reader.u32() != 0;
+        reader.done();
+        install_breakpoint(header, address, type, length, all_threads,
+                           all_threads ? list_task_ids(selected_pid_)
+                                       : std::vector<pid_t>{selected_pid_});
+    }
+
+    void handle_set_thread_breakpoint(const FrameHeader& header, Reader& reader) {
+        const std::uint32_t raw_tid = reader.u32();
+        if (raw_tid == 0 || raw_tid > static_cast<std::uint32_t>(std::numeric_limits<pid_t>::max())) {
+            send_error(header, -EINVAL, "invalid thread id");
+            return;
+        }
+        const pid_t tid = static_cast<pid_t>(raw_tid);
+        const std::uint64_t expected_start_time = reader.u64();
+        const std::uint64_t address = reader.u64();
+        reader.done();
+        const auto summary = read_process_summary(tid);
+        if (!summary || summary->tgid != selected_pid_) {
+            send_error(header, -ESRCH, "thread does not belong to selected process");
+            return;
+        }
+        if (summary->start_time_ticks != expected_start_time) {
+            send_error(header, -ESTALE, "thread identity changed before breakpoint install");
+            return;
+        }
+        install_breakpoint(header, address, AKDBG_BP_EXECUTE, 4, false,
+                           std::vector<pid_t>{tid}, expected_start_time);
     }
 
     void handle_clear_breakpoint(const FrameHeader& header, Reader& reader) {
@@ -1027,16 +1533,23 @@ private:
             initialize_header(request.hdr, AKDBG_CMD_RESUME_BREAKPOINT);
             request.handle = handle;
             request.action = action;
+            std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+            const auto stopped_before = stopped_handles_.find(key);
+            if (stopped_before == stopped_handles_.end() ||
+                stopped_before->second != handle) {
+                if (first_error == 0) first_error = -ENOENT;
+                continue;
+            }
+            stopped_handles_.erase(stopped_before);
             int result;
             do {
                 result = ioctl(device_fd_, AKDBG_IOC_RESUME_BREAKPOINT, &request);
             } while (result != 0 && errno == EINTR);
             if (result != 0) {
+                stopped_handles_[key] = handle;
                 if (first_error == 0) first_error = -errno;
                 continue;
             }
-            std::lock_guard<std::mutex> lock(breakpoints_mutex_);
-            stopped_handles_.erase(key);
             const auto retained = retained_handles_.find(key);
             if (action == AKDBG_RESUME_CONTINUE &&
                 retained != retained_handles_.end() &&
@@ -1142,6 +1655,255 @@ private:
         response.u32(static_cast<std::uint32_t>(snapshot.size()));
         for (const auto& watch : snapshot) write_watch(response, watch);
         send_response(header, 0, response);
+    }
+
+    // -----------------------------------------------------------------------
+    // WriteMemory: write raw bytes into selected process address space.
+    // Request:  u64 address, u32 length, bytes[length]
+    // Response: u32 bytes_written
+    // -----------------------------------------------------------------------
+    void handle_write_memory(const FrameHeader& header, Reader& reader) {
+        const std::uint64_t address = reader.u64();
+        const std::uint32_t length  = reader.u32();
+        const std::vector<std::uint8_t> data = reader.bytes(length);
+        reader.done();
+        if (!selected_summary()) { send_error(header, -ESRCH, "no process selected"); return; }
+        if (length == 0 || length > AKDBG_MAX_READ) { send_error(header, -EINVAL, "bad length"); return; }
+        akdbg_write_memory req{};
+        initialize_header(req.hdr, AKDBG_CMD_WRITE_MEMORY);
+        req.pid         = selected_pid_;
+        req.address     = address;
+        req.user_buffer = reinterpret_cast<std::uintptr_t>(data.data());
+        req.length      = length;
+        if (ioctl(device_fd_, AKDBG_IOC_WRITE_MEMORY, &req) != 0) {
+            send_error(header, -errno, "write_memory ioctl"); return;
+        }
+        Writer resp; resp.u32(req.bytes_written);
+        send_response(header, 0, resp);
+    }
+
+    void handle_resume_stopped_with_regs(const FrameHeader& header, Reader& reader) {
+        const std::uint32_t logical_id = reader.u32();
+        const pid_t tid = reader.i32();
+        const std::uint32_t action = reader.u32();
+        const std::uint64_t reg_mask = reader.u64();
+        const std::uint32_t pc_mask = reader.u32();
+        const std::uint32_t pstate_mask = reader.u32();
+        akdbg_resume_with_regs request{};
+        initialize_header(request.hdr, AKDBG_CMD_RESUME_WITH_REGS);
+        request.action = action;
+        request.reg_mask = reg_mask;
+        request.pc_mask = pc_mask;
+        request.pstate_mask = pstate_mask;
+        for (int index = 0; index < AKDBG_RESUME_REGS_GP_COUNT; index++)
+            request.regs[index] = reader.u64();
+        request.pc = reader.u64();
+        request.sp = reader.u64();
+        request.pstate = reader.u64();
+        reader.done();
+
+        const auto key = std::make_pair(logical_id, tid);
+        std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+        const auto stopped = stopped_handles_.find(key);
+        if (stopped == stopped_handles_.end()) {
+            send_error(header, -ENOENT, "stopped breakpoint thread handle not found");
+            return;
+        }
+        request.handle = stopped->second;
+        stopped_handles_.erase(stopped);
+        if (ioctl(device_fd_, AKDBG_IOC_RESUME_WITH_REGS, &request) != 0) {
+            stopped_handles_[key] = request.handle;
+            send_error(header, -errno, "resume stopped thread with registers");
+            return;
+        }
+        const auto retained = retained_handles_.find(key);
+        if (action == AKDBG_RESUME_CONTINUE && retained != retained_handles_.end()) {
+            handle_to_logical_.erase(retained->second);
+            retained_handles_.erase(retained);
+        }
+        send_response(header, 0, Writer{});
+    }
+
+    // -----------------------------------------------------------------------
+    // ResumeWithRegs: resume stopped breakpoint and overwrite registers.
+    // Request:  u32 handle, u32 action, u64 reg_mask, u32 pc_mask,
+    //           u32 pstate_mask, u64[31] regs, u64 pc, u64 sp, u64 pstate
+    // Response: (empty on success)
+    // -----------------------------------------------------------------------
+    void handle_resume_with_regs(const FrameHeader& header, Reader& reader) {
+        const std::uint32_t handle   = reader.u32();
+        const std::uint32_t action   = reader.u32();
+        const std::uint64_t reg_mask = reader.u64();
+        const std::uint32_t pc_mask = reader.u32();
+        const std::uint32_t pstate_mask = reader.u32();
+        akdbg_resume_with_regs req{};
+        initialize_header(req.hdr, AKDBG_CMD_RESUME_WITH_REGS);
+        req.handle   = handle;
+        req.action   = action;
+        req.reg_mask = reg_mask;
+        req.pc_mask = pc_mask;
+        req.pstate_mask = pstate_mask;
+        for (int i = 0; i < AKDBG_RESUME_REGS_GP_COUNT; i++)
+            req.regs[i] = reader.u64();
+        req.pc = reader.u64();
+        req.sp = reader.u64();
+        req.pstate = reader.u64();
+        reader.done();
+        if (ioctl(device_fd_, AKDBG_IOC_RESUME_WITH_REGS, &req) != 0) {
+            send_error(header, -errno, "resume_with_regs ioctl"); return;
+        }
+        send_response(header, 0, Writer{});
+    }
+
+    // -----------------------------------------------------------------------
+    // InjectLibrary: the full injection pipeline.
+    //
+    //  1. AKDBG_IOC_INJECT_FD  — kernel opens so_path with root creds,
+    //     copies to shmem, installs fd in target process (bypasses DAC+SELinux)
+    //  2. AKDBG_IOC_MMAP_INJECT — allocate anonymous RWX page in target
+    //  3. Build ARM64 trampoline + write via AKDBG_IOC_WRITE_MEMORY
+    //  4. Read target thread's current PC from /proc/<tid>/syscall
+    //  5. AKDBG_IOC_SET_BREAKPOINT on that PC to park the thread
+    //  6. Wait for BreakpointHit event (up to 30 s)
+    //  7. AKDBG_IOC_RESUME_WITH_REGS — overwrite PC → trampoline
+    //
+    // Note: steps 6-7 require event loop cooperation.  The current bridge
+    // architecture handles events asynchronously via event_loop().  Here we
+    // perform steps 1-5 synchronously and return the breakpoint handle to the
+    // client; the client resumes with AKDBG_IOC_RESUME_WITH_REGS when it
+    // receives the BreakpointHit event.  This avoids blocking the dispatch
+    // thread.
+    //
+    // Request:  string so_path
+    // Response: u64 trampoline_va, u64 dlopen_va, u32 bp_handle, u32 inject_fd,
+    //           u64 linker_base, u8 from_fd_flag
+    // -----------------------------------------------------------------------
+    void handle_inject_library(const FrameHeader& header, Reader& reader) {
+        const std::string so_path = reader.string();
+        const std::uint64_t known_pc = reader.u64();  // 0 = auto-detect from /proc/syscall
+        reader.done();
+
+        if (!selected_summary()) { send_error(header, -ESRCH, "no process selected"); return; }
+        if (so_path.empty() || so_path.size() >= AKDBG_INJECT_PATH_MAX) {
+            send_error(header, -EINVAL, "so_path empty or too long"); return;
+        }
+
+        // Step 1: install so into target as anonymous fd (kernel opens it)
+        akdbg_inject_fd ifd_req{};
+        initialize_header(ifd_req.hdr, AKDBG_CMD_INJECT_FD);
+        ifd_req.pid = selected_pid_;
+        std::strncpy(ifd_req.src_path, so_path.c_str(), AKDBG_INJECT_PATH_MAX - 1);
+        if (ioctl(device_fd_, AKDBG_IOC_INJECT_FD, &ifd_req) != 0) {
+            send_error(header, -errno, "inject_fd ioctl (kernel can't open so_path)"); return;
+        }
+        const int inject_fd_num = ifd_req.result_fd;
+
+        // NOTE: inject_fd uses shmem which has SELinux label "tmpfs".
+        // On SELinux Enforcing systems the target process (untrusted_app) may
+        // be denied stat/read/execute on tmpfs files, causing dlopen to fail
+        // with "Permission denied".  If injection fails, switch SELinux to
+        // Permissive:  adb shell su -c setenforce 0
+
+        // Step 2: locate __loader_dlopen_from_fd in target's linker64
+        DlopenInfo dli{};
+        if (!resolve_dlopen_info(selected_pid_, &dli)) {
+            send_error(header, -ENOENT, "cannot resolve dlopen in target linker64"); return;
+        }
+
+        // Step 3: mmap anonymous RWX page in target
+        akdbg_mmap_inject mmap_req{};
+        initialize_header(mmap_req.hdr, AKDBG_CMD_MMAP_INJECT);
+        mmap_req.pid    = selected_pid_;
+        mmap_req.length = static_cast<std::uint32_t>(kTrampolinePageSize);
+        if (ioctl(device_fd_, AKDBG_IOC_MMAP_INJECT, &mmap_req) != 0) {
+            send_error(header, -errno, "mmap_inject ioctl"); return;
+        }
+        const std::uint64_t page_va = mmap_req.result_address;
+
+        // Step 4: get target thread PC.
+        // If the caller supplied a known_pc (e.g. from a BreakpointHit event while
+        // the thread is parked by watch/breakpoint), use it directly — no need to
+        // wait for the thread to enter a syscall.
+        // Otherwise fall back to reading /proc/<pid>/syscall.
+        std::uint64_t thread_pc = known_pc;
+        if (thread_pc == 0) {
+            const std::string sc = read_file(
+                "/proc/" + std::to_string(selected_pid_) + "/syscall", 256);
+            if (!sc.empty()) {
+                std::istringstream ss(sc);
+                std::vector<std::string> tokens;
+                std::string tok;
+                while (ss >> tok) tokens.push_back(tok);
+                // format: syscall_nr arg0..arg5 sp pc
+                if (tokens.size() >= 2) {
+                    try { thread_pc = std::stoull(tokens.back(), nullptr, 16); }
+                    catch (...) {}
+                }
+            }
+        }
+        if (thread_pc == 0) {
+            send_error(header, -EINVAL,
+                "cannot determine thread PC: thread is not blocked in a syscall and "
+                "no known_pc was provided. Either wait for the thread to block "
+                "(epoll_wait/binder/futex), or use the watch feature to stop it at "
+                "startup and pass its PC from the BreakpointHit event."); return;
+        }
+
+        // Step 5: build trampoline with saved_pc = thread_pc, write to page
+        const auto trampoline = build_trampoline_page(page_va, thread_pc, dli, inject_fd_num);
+        akdbg_write_memory wr_req{};
+        initialize_header(wr_req.hdr, AKDBG_CMD_WRITE_MEMORY);
+        wr_req.pid         = selected_pid_;
+        wr_req.address     = page_va;
+        wr_req.user_buffer = reinterpret_cast<std::uintptr_t>(trampoline.data());
+        wr_req.length      = static_cast<std::uint32_t>(trampoline.size());
+        if (ioctl(device_fd_, AKDBG_IOC_WRITE_MEMORY, &wr_req) != 0) {
+            send_error(header, -errno, "write trampoline to target"); return;
+        }
+
+        // Step 6: set hardware execute breakpoint at thread_pc to park it
+        akdbg_breakpoint_request bp_req{};
+        initialize_header(bp_req.hdr, AKDBG_CMD_SET_BREAKPOINT);
+        bp_req.tid     = selected_pid_;
+        bp_req.type    = AKDBG_BP_EXECUTE;
+        bp_req.address = thread_pc;
+        bp_req.length  = 4;
+        if (ioctl(device_fd_, AKDBG_IOC_SET_BREAKPOINT, &bp_req) != 0) {
+            send_error(header, -errno, "set_breakpoint for inject"); return;
+        }
+        const std::uint32_t bp_handle = bp_req.handle;
+
+        // Register the injection breakpoint in the logical breakpoint table so
+        // that the event loop can dispatch a BreakpointHit event to the client.
+        // Without this, handle_to_logical_ has no entry for bp_handle and the
+        // event is silently dropped — leaving the target thread parked forever.
+        std::uint32_t inject_logical_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+            inject_logical_id = next_logical_id_++;
+            BreakpointRecord inj_rec;
+            inj_rec.id       = inject_logical_id;
+            inj_rec.address  = thread_pc;
+            inj_rec.type     = AKDBG_BP_EXECUTE;
+            inj_rec.length   = 4;
+            inj_rec.all_threads = false;
+            inj_rec.handles.emplace_back(selected_pid_, bp_handle);
+            breakpoints_[inject_logical_id] = inj_rec;
+            handle_to_logical_[bp_handle] = inject_logical_id;
+        }
+
+        // Respond: client waits for BreakpointHit(logical_id) then calls
+        // ResumeWithRegs with pc = trampoline code start.
+        Writer resp;
+        resp.u64(page_va);
+        resp.u64(dli.func_va);
+        resp.u32(bp_handle);
+        resp.u32(static_cast<std::uint32_t>(inject_fd_num));
+        resp.u64(dli.linker_base);
+        resp.u32(dli.from_fd ? 1U : 0U);
+        resp.u64(page_va + kCodeStart);  // trampoline entry point
+        resp.u32(inject_logical_id);     // logical id for BreakpointHit matching
+        send_response(header, 0, resp);
     }
 
     std::optional<ProcessSummary> selected_summary() const {
@@ -1314,6 +2076,361 @@ private:
         return first_error;
     }
 
+    std::uint64_t resolve_capture_address(const TraceMemoryCapture& capture,
+                                          const std::uint64_t* regs, std::uint64_t pc, std::uint64_t sp) const {
+        std::uint64_t base = 0;
+        switch (capture.kind) {
+            case TraceMemoryCapture::Kind::Absolute: base = capture.address; break;
+            case TraceMemoryCapture::Kind::GpRegister: base = regs[capture.reg_index % AKDBG_GP_REG_COUNT]; break;
+            case TraceMemoryCapture::Kind::Sp: base = sp; break;
+            case TraceMemoryCapture::Kind::Pc: base = pc; break;
+        }
+        const std::int64_t adjusted = static_cast<std::int64_t>(base) + capture.offset -
+                                      static_cast<std::int64_t>(capture.before);
+        return adjusted < 0 ? 0 : static_cast<std::uint64_t>(adjusted);
+    }
+
+    TraceSnapshot capture_snapshot(std::uint64_t address, std::uint32_t length,
+                                   const std::vector<MapRegion>& maps) {
+        TraceSnapshot snapshot;
+        snapshot.address = address;
+        snapshot.requested = length;
+        if (length == 0 || length > AKDBG_MAX_READ) {
+            snapshot.status = -EINVAL;
+            return snapshot;
+        }
+        const auto region = std::upper_bound(maps.begin(), maps.end(), address,
+            [](std::uint64_t value, const MapRegion& item) { return value < item.start; });
+        if (region != maps.begin()) {
+            const auto& candidate = *std::prev(region);
+            if (address >= candidate.start && address < candidate.end) {
+                snapshot.vma_start = candidate.start;
+                snapshot.vma_end = candidate.end;
+                snapshot.permissions = candidate.permissions;
+                snapshot.path = candidate.path;
+            }
+        }
+        std::vector<std::uint8_t> data(length);
+        akdbg_read_memory request{};
+        initialize_header(request.hdr, AKDBG_CMD_READ_MEMORY);
+        request.pid = selected_pid_;
+        request.address = address;
+        request.user_buffer = reinterpret_cast<std::uintptr_t>(data.data());
+        request.length = length;
+        if (ioctl(device_fd_, AKDBG_IOC_READ_MEMORY, &request) != 0) {
+            snapshot.status = -errno;
+            return snapshot;
+        }
+        snapshot.bytes_read = request.bytes_read;
+        snapshot.status = request.bytes_read == length ? 0 : -EFAULT;
+        data.resize(request.bytes_read);
+        snapshot.data = std::move(data);
+        return snapshot;
+    }
+
+    int resume_trace_thread(std::uint32_t logical_id, pid_t tid, std::uint32_t handle) {
+        akdbg_breakpoint_resume request{};
+        initialize_header(request.hdr, AKDBG_CMD_RESUME_BREAKPOINT);
+        request.handle = handle;
+        request.action = AKDBG_RESUME_CONTINUE;
+        int result;
+        do {
+            result = ioctl(device_fd_, AKDBG_IOC_RESUME_BREAKPOINT, &request);
+        } while (result != 0 && errno == EINTR);
+        if (result != 0) return -errno;
+        std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+        const auto key = std::make_pair(logical_id, tid);
+        stopped_handles_.erase(key);
+        const auto retained = retained_handles_.find(key);
+        if (retained != retained_handles_.end() && retained->second == handle) {
+            retained_handles_.erase(retained);
+            handle_to_logical_.erase(handle);
+        }
+        return 0;
+    }
+
+    void append_trace_jsonl(const TraceEventRecord& event) {
+        if (trace_.output_path.empty()) return;
+        std::ofstream file(trace_.output_path, std::ios::app);
+        if (!file) return;
+        file << "{\"sequence\":" << event.sequence
+             << ",\"timestamp_ns\":" << event.timestamp_ns
+             << ",\"pid\":" << event.pid
+             << ",\"tid\":" << event.tid
+             << ",\"process_start_time_ticks\":" << event.process_start_time
+             << ",\"breakpoint_id\":" << event.breakpoint_id
+             << ",\"runtime_pc\":" << event.pc
+             << ",\"sp\":" << event.sp
+             << ",\"sequence_gap\":" << (event.sequence_gap ? "true" : "false")
+             << ",\"registers\":{";
+        bool first_reg = true;
+        for (std::uint32_t index = 0; index < AKDBG_GP_REG_COUNT; ++index) {
+            if (!first_reg) file << ',';
+            first_reg = false;
+            file << "\"x" << index << "\":" << event.regs[index];
+        }
+        file << ",\"pc\":" << event.pc << ",\"pstate\":" << event.pstate << "}"
+             << ",\"snapshots\":[";
+        for (std::size_t index = 0; index < event.snapshots.size(); ++index) {
+            if (index != 0) file << ',';
+            const auto& snapshot = event.snapshots[index];
+            file << "{\"address\":" << snapshot.address
+                 << ",\"bytes_read\":" << snapshot.bytes_read
+                 << ",\"status\":" << snapshot.status
+                 << ",\"permissions\":\"" << snapshot.permissions
+                 << "\",\"path\":\"" << snapshot.path
+                 << "\",\"data_hex\":\"" << hex_encode(snapshot.data) << "\"}";
+        }
+        file << "]}\n";
+    }
+
+    void finalize_trace(const std::string& reason) {
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        if (!trace_.active) return;
+        trace_.active = false;
+        trace_.complete = true;
+        trace_.reason = reason;
+    }
+
+    void handle_trace_capture_and_resume(const akdbg_event& event, std::uint32_t logical_id,
+                                         std::uint64_t process_start_time) {
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        if (!trace_.active || trace_.complete) return;
+        const bool tid_ok = trace_.tids.empty() ||
+            std::find(trace_.tids.begin(), trace_.tids.end(), event.tid) != trace_.tids.end();
+        const bool bp_ok = trace_.breakpoint_ids.empty() ||
+            std::find(trace_.breakpoint_ids.begin(), trace_.breakpoint_ids.end(), logical_id) != trace_.breakpoint_ids.end();
+        if (!tid_ok || !bp_ok) {
+            resume_trace_thread(logical_id, event.tid, event.handle);
+            return;
+        }
+        const std::vector<MapRegion> maps = read_maps(selected_pid_);
+        TraceEventRecord record;
+        record.sequence = event.sequence;
+        record.timestamp_ns = event.timestamp_ns;
+        record.pid = event.pid;
+        record.tid = event.tid;
+        record.process_start_time = process_start_time;
+        record.breakpoint_id = logical_id;
+        record.address = event.address;
+        record.pc = event.pc;
+        record.sp = event.sp;
+        record.stop_reason = event.stop_reason;
+        record.pstate = event.pstate;
+        std::memcpy(record.regs, event.regs, sizeof(event.regs));
+        if (trace_.expected_sequence != 0 && event.sequence != trace_.expected_sequence)
+            record.sequence_gap = true;
+        trace_.expected_sequence = event.sequence + 1;
+        if (trace_.first_sequence == 0) trace_.first_sequence = event.sequence;
+        trace_.last_sequence = event.sequence;
+        for (const auto& capture : trace_.memory) {
+            const std::uint64_t address = resolve_capture_address(capture, record.regs, event.pc, event.sp);
+            const std::uint32_t length = capture.length != 0
+                ? capture.length : capture.before + capture.after;
+            record.snapshots.push_back(capture_snapshot(address, length, maps));
+        }
+        trace_.events.push_back(std::move(record));
+        const auto& retained = trace_.events.back();
+        append_trace_jsonl(retained);
+        const bool limit_reached = trace_.events.size() >= trace_.max_events;
+        const bool duration_reached = std::chrono::steady_clock::now() - trace_.started_at >=
+                                      std::chrono::milliseconds(trace_.max_duration_ms);
+        if (limit_reached || duration_reached) {
+            trace_.active = false;
+            trace_.complete = true;
+            trace_.reason = limit_reached ? "max_events" : "max_duration";
+            if (trace_.auto_continue)
+                resume_trace_thread(logical_id, event.tid, event.handle);
+            return;
+        }
+        if (trace_.auto_continue) {
+            const int status = resume_trace_thread(logical_id, event.tid, event.handle);
+            if (status != 0) {
+                trace_.active = false;
+                trace_.complete = true;
+                trace_.reason = "resume_failed:" + std::string(std::strerror(-status));
+            }
+        }
+    }
+
+    void handle_start_trace_session(const FrameHeader& header, Reader& reader) {
+        const std::uint32_t max_events = reader.u32();
+        const std::uint32_t max_duration_ms = reader.u32();
+        const bool auto_continue = reader.u32() != 0;
+        const bool stop_on_process_exit = reader.u32() != 0;
+        const std::uint32_t tid_count = reader.u32();
+        std::vector<pid_t> tids;
+        for (std::uint32_t index = 0; index < tid_count; ++index) tids.push_back(reader.i32());
+        const std::uint32_t bp_count = reader.u32();
+        std::vector<std::uint32_t> breakpoint_ids;
+        for (std::uint32_t index = 0; index < bp_count; ++index) breakpoint_ids.push_back(reader.u32());
+        const std::uint32_t memory_count = reader.u32();
+        std::vector<TraceMemoryCapture> memory;
+        for (std::uint32_t index = 0; index < memory_count; ++index) {
+            TraceMemoryCapture capture;
+            capture.kind = static_cast<TraceMemoryCapture::Kind>(reader.u32());
+            capture.address = reader.u64();
+            capture.reg_index = reader.u32();
+            capture.offset = static_cast<std::int64_t>(reader.u64());
+            capture.before = reader.u32();
+            capture.after = reader.u32();
+            capture.length = reader.u32();
+            if (capture.kind > TraceMemoryCapture::Kind::Pc ||
+                capture.reg_index >= AKDBG_GP_REG_COUNT ||
+                capture.length > AKDBG_MAX_READ ||
+                (capture.before + capture.after) > AKDBG_MAX_READ) {
+                send_error(header, -EINVAL, "invalid trace memory capture");
+                return;
+            }
+            memory.push_back(capture);
+        }
+        const std::string output_path = reader.string();
+        reader.done();
+        if (max_events == 0 || max_events > 100000 || max_duration_ms == 0 || max_duration_ms > 3600000) {
+            send_error(header, -EINVAL, "invalid trace session limits");
+            return;
+        }
+        if (!selected_summary()) {
+            send_error(header, -ESRCH, "selected process exited or PID was reused");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(trace_mutex_);
+            trace_ = TraceSessionState{};
+            trace_.active = true;
+            trace_.max_events = max_events;
+            trace_.max_duration_ms = max_duration_ms;
+            trace_.auto_continue = auto_continue;
+            trace_.stop_on_process_exit = stop_on_process_exit;
+            trace_.tids = std::move(tids);
+            trace_.breakpoint_ids = std::move(breakpoint_ids);
+            trace_.memory = std::move(memory);
+            trace_.output_path = output_path;
+            trace_.started_at = std::chrono::steady_clock::now();
+            if (!output_path.empty()) {
+                std::ofstream file(output_path, std::ios::trunc);
+            }
+        }
+        Writer response;
+        response.u32(1);
+        send_response(header, 0, response);
+    }
+
+    void handle_trace_session_status(const FrameHeader& header) {
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        Writer response;
+        response.u32(trace_.active ? 1 : 0);
+        response.u32(trace_.complete ? 1 : 0);
+        response.u32(static_cast<std::uint32_t>(trace_.events.size()));
+        response.u32(trace_.events.empty() ? 0 : (trace_.events.back().sequence_gap ? 1 : 0));
+        response.u64(trace_.first_sequence);
+        response.u64(trace_.last_sequence);
+        response.string(trace_.reason);
+        send_response(header, 0, response);
+    }
+
+    void handle_trace_session_events(const FrameHeader& header, Reader& reader) {
+        const std::uint32_t mode = reader.u32();
+        const std::uint32_t limit = reader.u32();
+        reader.done();
+        if (limit == 0 || limit > 10000) {
+            send_error(header, -EINVAL, "invalid trace event limit");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        const std::size_t total = trace_.events.size();
+        const std::size_t start = mode == 1 ? trace_.consumed : 0;
+        const std::size_t end = std::min(start + limit, total);
+        Writer response;
+        response.u32(static_cast<std::uint32_t>(total));
+        response.u32(static_cast<std::uint32_t>(end - start));
+        response.u32(static_cast<std::uint32_t>(end));
+        for (std::size_t index = start; index < end; ++index) {
+            const auto& event = trace_.events[index];
+            response.u64(event.sequence);
+            response.u64(event.timestamp_ns);
+            response.i32(event.pid);
+            response.i32(event.tid);
+            response.u64(event.process_start_time);
+            response.u32(event.breakpoint_id);
+            response.u64(event.address);
+            response.u64(event.pc);
+            response.u64(event.sp);
+            response.u32(event.stop_reason);
+            response.u32(event.sequence_gap ? 1 : 0);
+            response.u32(AKDBG_GP_REG_COUNT);
+            for (std::uint32_t reg = 0; reg < AKDBG_GP_REG_COUNT; ++reg)
+                response.u64(event.regs[reg]);
+            response.u64(event.pstate);
+            response.u32(static_cast<std::uint32_t>(event.snapshots.size()));
+            for (const auto& snapshot : event.snapshots) {
+                response.u64(snapshot.address);
+                response.u64(snapshot.vma_start);
+                response.u64(snapshot.vma_end);
+                response.u32(snapshot.requested);
+                response.u32(snapshot.bytes_read);
+                response.i32(snapshot.status);
+                response.string(snapshot.permissions);
+                response.string(snapshot.path);
+                response.u32(static_cast<std::uint32_t>(snapshot.data.size()));
+                response.bytes(snapshot.data.data(), snapshot.data.size());
+            }
+        }
+        if (mode == 1) trace_.consumed = end;
+        send_response(header, 0, response);
+    }
+
+    void handle_trace_session_stop(const FrameHeader& header) {
+        finalize_trace("stopped_by_client");
+        send_response(header, 0, Writer{});
+    }
+
+    void handle_trace_session_export(const FrameHeader& header, Reader& reader) {
+        const std::string output_path = reader.string();
+        reader.done();
+        if (output_path.empty()) {
+            send_error(header, -EINVAL, "export path is required");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        std::ofstream file(output_path, std::ios::trunc);
+        if (!file) {
+            send_error(header, -errno, "open export file");
+            return;
+        }
+        file << "{\"format_version\":1,\"architecture\":\"aarch64\",\"events\":[";
+        for (std::size_t index = 0; index < trace_.events.size(); ++index) {
+            if (index != 0) file << ',';
+            const auto& event = trace_.events[index];
+            file << "{\"sequence\":" << event.sequence
+                 << ",\"pid\":" << event.pid
+                 << ",\"tid\":" << event.tid
+                 << ",\"breakpoint_id\":" << event.breakpoint_id
+                 << ",\"pc\":" << event.pc
+                 << ",\"sp\":" << event.sp
+                 << ",\"snapshots\":[";
+            for (std::size_t s = 0; s < event.snapshots.size(); ++s) {
+                if (s != 0) file << ',';
+                const auto& snapshot = event.snapshots[s];
+                file << "{\"address\":" << snapshot.address
+                     << ",\"bytes_read\":" << snapshot.bytes_read
+                     << ",\"status\":" << snapshot.status
+                     << ",\"permissions\":\"" << snapshot.permissions
+                     << "\",\"path\":\"" << snapshot.path
+                     << "\",\"data_base64\":\"" << hex_encode(snapshot.data) << "\"}";
+            }
+            file << "]}";
+        }
+        file << "]}";
+        const bool ok = static_cast<bool>(file);
+        if (!ok) send_error(header, -errno, "write export file");
+        else {
+            Writer response;
+            response.u32(static_cast<std::uint32_t>(trace_.events.size()));
+            send_response(header, 0, response);
+        }
+    }
+
     void event_loop() {
         while (!stopping_.load() && !g_stop.load()) {
             pollfd descriptor{device_fd_, POLLIN, 0};
@@ -1322,7 +2439,16 @@ private:
                 if (errno == EINTR) continue;
                 break;
             }
-            if (ready == 0 || (descriptor.revents & POLLIN) == 0) continue;
+            if (ready == 0 || (descriptor.revents & POLLIN) == 0) {
+                bool finalize_exit = false;
+                {
+                    std::lock_guard<std::mutex> lock(trace_mutex_);
+                    if (trace_.active && trace_.stop_on_process_exit && !selected_summary())
+                        finalize_exit = true;
+                }
+                if (finalize_exit) finalize_trace("process_exit");
+                continue;
+            }
             akdbg_event event{};
             const ssize_t size = read(device_fd_, &event, sizeof(event));
             if (size != static_cast<ssize_t>(sizeof(event))) continue;
@@ -1392,6 +2518,18 @@ private:
             }
             const auto summary = read_process_summary(event.pid);
             if (summary) process_start_time = summary->start_time_ticks;
+            if ((event.event_flags & AKDBG_EVENT_STOPPED) &&
+                !(event.event_flags & AKDBG_EVENT_EARLY_STOP)) {
+                bool trace_owns = false;
+                {
+                    std::lock_guard<std::mutex> lock(trace_mutex_);
+                    trace_owns = trace_.active && !trace_.complete;
+                }
+                if (trace_owns) {
+                    handle_trace_capture_and_resume(event, logical_id, process_start_time);
+                    continue;
+                }
+            }
             Writer payload;
             payload.u32(logical_id);
             payload.u64(event.sequence);
@@ -1490,6 +2628,8 @@ private:
     std::map<std::pair<std::uint32_t, pid_t>, std::uint32_t> retained_handles_;
     std::map<std::uint32_t, WatchRecord> watches_;
     std::unordered_map<std::uint32_t, std::uint32_t> watch_handle_to_logical_;
+    std::mutex trace_mutex_;
+    TraceSessionState trace_;
 };
 
 bool safe_socket_name(const std::string& value) {
