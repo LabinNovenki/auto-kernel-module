@@ -122,7 +122,7 @@ public sealed class McpServerTests
                 "kerneldbg_execution_wait_stop", "kerneldbg_execution_stops", "kerneldbg_execution_continue", "kerneldbg_execution_step",
                 "kerneldbg_execution_step_n", "kerneldbg_execution_resume_registers", "kerneldbg_startup_watch_add", "kerneldbg_startup_watch_list",
                 "kerneldbg_startup_watch_clear", "kerneldbg_startup_wait", "kerneldbg_startup_launch_and_wait", "kerneldbg_trace_start", "kerneldbg_trace_status",
-                "kerneldbg_trace_wait", "kerneldbg_trace_cancel", "kerneldbg_library_inject", "kerneldbg_launch_profile_run", "kerneldbg_breakpoint_batch_set", "kerneldbg_trace_session_create", "kerneldbg_trace_session_status", "kerneldbg_trace_session_events", "kerneldbg_trace_session_stop", "kerneldbg_trace_session_export",
+                "kerneldbg_trace_wait", "kerneldbg_trace_cancel", "kerneldbg_library_inject", "kerneldbg_launch_profile_run", "kerneldbg_breakpoint_batch_set", "kerneldbg_trace_session_create", "kerneldbg_trace_session_status", "kerneldbg_trace_session_events", "kerneldbg_trace_session_stop", "kerneldbg_trace_session_export", "kerneldbg_batch_trace_run", "kerneldbg_lifecycle_events",
             ];
             Assert.Equal(expectedNames.Order(), names.Order());
             Assert.Contains("kerneldbg_trace_start", names);

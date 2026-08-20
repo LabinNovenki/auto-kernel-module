@@ -17,6 +17,7 @@ internal enum WireCommand : ushort
     BreakpointHit = 0x8001,
     WatchExpired = 0x8002,
     TraceEvent = 0x8003,
+    LifecycleEvent = 0x8004,
 }
 
 [Flags]

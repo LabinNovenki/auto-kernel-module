@@ -15,6 +15,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     private readonly object _eventLock = new();
     private readonly List<BreakpointHit> _events = [];
     private readonly Dictionary<(uint LogicalId, int Tid), BreakpointHit> _stopped = [];
+    private readonly List<LifecycleEvent> _lifecycleEvents = [];
     private TaskCompletionSource<bool> _eventChanged = NewEventSignal();
     private readonly ConcurrentDictionary<string, MemorySearchSnapshot> _searches = new();
     private DebugSession? _session;
@@ -47,6 +48,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
             _session = await DebugSession.CreateAsync(path, cancellationToken).ConfigureAwait(false);
             _session.BreakpointHit += OnBreakpointHit;
             _session.WatchExpired += OnWatchExpired;
+            _session.LifecycleEvent += OnLifecycleEvent;
             _session.ConnectionLost += OnConnectionLost;
             _session.TargetProcessLost += OnTargetProcessLost;
             _connectionError = null;
@@ -274,6 +276,33 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
         SignalEventChanged();
     }
 
+    private void OnLifecycleEvent(LifecycleEvent lifecycle)
+    {
+        lock (_eventLock)
+        {
+            _lifecycleEvents.Add(lifecycle);
+            if (_lifecycleEvents.Count > MaximumBufferedEvents)
+                _lifecycleEvents.RemoveRange(0, _lifecycleEvents.Count - MaximumBufferedEvents);
+        }
+        _logger.LogInformation("KernelDBG lifecycle {Reason}: PID {Pid} / TID {Tid}", lifecycle.ReasonText, lifecycle.Pid, lifecycle.Tid);
+        SignalEventChanged();
+    }
+
+    public IReadOnlyList<object> GetLifecycleEvents()
+    {
+        lock (_eventLock)
+            return _lifecycleEvents.Select(evt => (object)new
+            {
+                sequence = evt.Sequence.ToString(),
+                timestamp_ns = evt.TimestampNs.ToString(),
+                evt.Pid,
+                evt.Tid,
+                reason = evt.Reason.ToString(),
+                reason_text = evt.ReasonText,
+                process_start_time_ticks = evt.ProcessStartTimeTicks.ToString(),
+            }).ToArray();
+    }
+
     private void OnConnectionLost(string message)
     {
         _connectionError = new IOException(message);
@@ -285,6 +314,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
         {
             _events.Clear();
             _stopped.Clear();
+            _lifecycleEvents.Clear();
         }
         _targetLossReason = "调试桥连接已断开；目标执行状态未知，已使本地停止事件失效";
         _targetLossTime = DateTimeOffset.UtcNow;
@@ -330,7 +360,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
         _targetLossReason = null;
         _targetLossTime = null;
         _searches.Clear();
-        lock (_eventLock) { _events.Clear(); _stopped.Clear(); }
+        lock (_eventLock) { _events.Clear(); _stopped.Clear(); _lifecycleEvents.Clear(); }
     }
 
     private void ThrowIfDisposed()
@@ -354,6 +384,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
         {
             _session.BreakpointHit -= OnBreakpointHit;
             _session.WatchExpired -= OnWatchExpired;
+            _session.LifecycleEvent -= OnLifecycleEvent;
             _session.ConnectionLost -= OnConnectionLost;
             _session.TargetProcessLost -= OnTargetProcessLost;
             await _session.DisposeAsync().ConfigureAwait(false);

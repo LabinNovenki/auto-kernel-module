@@ -88,6 +88,105 @@ public sealed partial class KernelDbgAgentHost
         return ProjectTraceStatus(status);
     }
 
+    public async Task<object> RunBatchTraceAsync(KernelDbgBatchRunOptions options, CancellationToken cancellationToken)
+    {
+        EnsureConnected();
+        if (options.Runs is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(options), "runs must be 1..1000");
+        if (options.DelayBetweenRunsMs is < 0 or > 60000) throw new ArgumentOutOfRangeException(nameof(options));
+        var results = new List<object>();
+        for (var run = 0; run < options.Runs && !cancellationToken.IsCancellationRequested; run++)
+        {
+            var runId = run + 1;
+            try
+            {
+                var launched = await LaunchProfileAsync(options.LaunchProfile, TimeSpan.FromSeconds(Math.Clamp(options.StartupTimeoutSeconds, 1, 300)), cancellationToken).ConfigureAwait(false);
+                object? breakpointSummary = null;
+                if (options.Breakpoints is { Length: > 0 })
+                    breakpointSummary = await SetBreakpointBatchAsync(options.Breakpoints, cancellationToken).ConfigureAwait(false);
+
+                await StartVmTraceAsync(new KernelDbgTraceSessionOptions
+                {
+                    MaxEvents = Math.Clamp(options.MaxEventsPerRun, 1, 100_000),
+                    MaxDurationMs = Math.Clamp(options.MaxDurationPerRunMs, 1, 3_600_000),
+                    AutoContinue = true,
+                    Capture = options.Capture,
+                }, cancellationToken).ConfigureAwait(false);
+
+                var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(Math.Clamp(options.MaxDurationPerRunMs, 1, 3_600_000) + 5000);
+                TraceSessionStatus status;
+                do
+                {
+                    await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+                    status = await Session.TraceSessionStatusAsync(cancellationToken).ConfigureAwait(false);
+                }
+                while (status.Active && DateTime.UtcNow < deadline);
+
+                var events = await Session.TraceSessionEventsAsync(false, Math.Clamp(options.MaxEventsPerRun, 1, 100_000), cancellationToken).ConfigureAwait(false);
+                var handlerPcs = events.Events
+                    .Where(evt => evt.Registers.Count > 5)
+                    .Select(evt => McpJson.Hex(evt.Registers[5]))
+                    .Distinct()
+                    .ToArray();
+
+                await StopVmTraceAsync(cancellationToken).ConfigureAwait(false);
+
+                results.Add(new
+                {
+                    run_id = runId,
+                    ok = true,
+                    module_base = ExtractModuleBase(breakpointSummary),
+                    breakpoints = breakpointSummary,
+                    event_count = status.EventCount,
+                    sequence_gap = status.SequenceGap,
+                    dropped_events = status.DroppedEvents.ToString(),
+                    reason = string.IsNullOrEmpty(status.Reason) ? null : status.Reason,
+                    distinct_x5_handlers = handlerPcs,
+                });
+
+                if (!string.IsNullOrWhiteSpace(options.OutputDirectory))
+                    await WriteRunArtifactsAsync(runId, options.OutputDirectory, events.Events, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                results.Add(new { run_id = runId, ok = false, error = error.Message });
+            }
+            if (run < options.Runs - 1)
+                await Task.Delay(options.DelayBetweenRunsMs, cancellationToken).ConfigureAwait(false);
+        }
+        return new { runs = options.Runs, succeeded = results.Count(item => ((dynamic)item).ok == true), results };
+    }
+
+    private static string? ExtractModuleBase(object? breakpointSummary)
+    {
+        if (breakpointSummary is null) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(JsonSerializer.Serialize(breakpointSummary));
+            foreach (var item in document.RootElement.GetProperty("results").EnumerateArray())
+                if (item.TryGetProperty("module_base", out var moduleBase) && moduleBase.ValueKind == JsonValueKind.String)
+                    return moduleBase.GetString();
+        }
+        catch { }
+        return null;
+    }
+
+    private async Task WriteRunArtifactsAsync(int runId, string outputDirectory, IReadOnlyList<TraceEvent> events, CancellationToken cancellationToken)
+    {
+        var directory = Path.Combine(outputDirectory, $"run-{runId:D4}");
+        Directory.CreateDirectory(directory);
+        var document = BuildUnicornDocument(events, includeSnapshots: true);
+        await File.WriteAllTextAsync(Path.Combine(directory, "snapshot.json"),
+            JsonSerializer.Serialize(document, new JsonSerializerOptions { WriteIndented = true }), cancellationToken).ConfigureAwait(false);
+        await using (var stream = File.CreateText(Path.Combine(directory, "events.jsonl")))
+        {
+            foreach (var evt in events)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await stream.WriteLineAsync(JsonSerializer.Serialize(ProjectTraceEvent(evt))).ConfigureAwait(false);
+            }
+        }
+    }
+
     public async Task<object> ExportVmTraceAsync(string outputPath, bool includeSnapshots, CancellationToken cancellationToken)
     {
         EnsureProcessOpen();
@@ -163,6 +262,7 @@ public sealed partial class KernelDbgAgentHost
         state = status.Active ? "running" : status.Complete ? "completed" : "created",
         event_count = status.EventCount,
         sequence_gap = status.SequenceGap,
+        dropped_events = status.DroppedEvents.ToString(),
         first_sequence = status.FirstSequence.ToString(),
         last_sequence = status.LastSequence.ToString(),
         reason = string.IsNullOrEmpty(status.Reason) ? null : status.Reason,
@@ -181,6 +281,7 @@ public sealed partial class KernelDbgAgentHost
         stop_reason = evt.StopReason,
         sequence_gap = evt.SequenceGap,
         registers = evt.Registers.Select((value, index) => new { name = $"x{index}", value = McpJson.Hex(value) }).ToArray(),
+        system_registers = new { tpidr_el0 = McpJson.Hex(evt.TpidrEl0) },
         snapshots = evt.Snapshots.Select(snapshot => new
         {
             address = McpJson.Hex(snapshot.Address),
@@ -210,6 +311,7 @@ public sealed partial class KernelDbgAgentHost
             pc = McpJson.Hex(evt.Pc),
             sp = McpJson.Hex(evt.Sp),
             registers = evt.Registers.Select((value, index) => new { name = $"x{index}", value = McpJson.Hex(value) }).ToArray(),
+            system_registers = new { tpidr_el0 = McpJson.Hex(evt.TpidrEl0) },
             memory_pages = !includeSnapshots ? null : evt.Snapshots.Select(snapshot => new
             {
                 start = McpJson.Hex(snapshot.Address),

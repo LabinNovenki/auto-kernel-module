@@ -34,4 +34,12 @@ public static class VmTraceTools
     [McpServerTool, Description("Export the current continuous trace as Unicorn-oriented JSON containing register snapshots and captured memory in base64.")]
     public static async Task<string> kerneldbg_trace_session_export(KernelDbgAgentHost host, [Description("Absolute Windows output path.")] string output_path, bool include_snapshots = true, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.ExportVmTraceAsync(output_path, include_snapshots, cancellationToken));
+
+    [McpServerTool, Description("Run the same launch+breakpoint+trace pipeline N times, re-reading the module base each run to handle ASLR, and summarize per-run module base, event count, sequence gap, dropped events and distinct X5 handlers. Optionally writes run-*/snapshot.json and events.jsonl under output_directory.")]
+    public static async Task<string> kerneldbg_batch_trace_run(KernelDbgAgentHost host, KernelDbgBatchRunOptions options, CancellationToken cancellationToken = default)
+        => McpJson.Serialize(await host.RunBatchTraceAsync(options, cancellationToken));
+
+    [McpServerTool, Description("Return buffered process/thread lifecycle events (thread create/exit, process exit) observed for instrumented targets.")]
+    public static string kerneldbg_lifecycle_events(KernelDbgAgentHost host)
+        => McpJson.Serialize(host.GetLifecycleEvents());
 }

@@ -107,6 +107,7 @@ void akdbg_watches_exit(void);
 
 void akdbg_event_push(const struct akdbg_event *event);
 void akdbg_event_push_watch_expired(u32 rule_handle);
+void akdbg_event_stats(u64 *dropped, u64 *sequence);
 ssize_t akdbg_event_read(char __user *buf, size_t count, bool nonblock);
 __poll_t akdbg_event_poll(struct file *file, poll_table *wait);
 void akdbg_events_init(void);

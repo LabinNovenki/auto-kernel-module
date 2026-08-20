@@ -25,6 +25,7 @@ internal sealed class DebugSession : IAsyncDisposable
 
     public event Action<BreakpointHit>? BreakpointHit;
     public event Action<uint>? WatchExpired;
+    public event Action<LifecycleEvent>? LifecycleEvent;
     public event Action<string>? ConnectionLost;
     public event Action<ProcessMetadata, string>? TargetProcessLost;
 
@@ -303,7 +304,7 @@ internal sealed class DebugSession : IAsyncDisposable
         var payload = await RequireBridge().RequestAsync(WireCommand.TraceSessionStatus, cancellationToken: cancellationToken).ConfigureAwait(false);
         var reader = new WireReader(payload);
         var result = new TraceSessionStatus(reader.U32() != 0, reader.U32() != 0, checked((int)reader.U32()),
-            reader.U32() != 0, reader.U64(), reader.U64(), reader.String());
+            reader.U32() != 0, reader.U64(), reader.U64(), reader.String(), reader.U64());
         reader.Done(); return result;
     }
 
@@ -343,6 +344,7 @@ internal sealed class DebugSession : IAsyncDisposable
         var registers = new ulong[regCount];
         for (var i = 0; i < regCount; i++) registers[i] = reader.U64();
         var pstate = reader.U64();
+        var tpidrEl0 = reader.U64();
         var snapshotCount = BoundedCount(reader.U32(), 64, "trace snapshot");
         var snapshots = new List<TraceSnapshot>(snapshotCount);
         for (var i = 0; i < snapshotCount; i++)
@@ -358,7 +360,7 @@ internal sealed class DebugSession : IAsyncDisposable
             var dataLength = BoundedCount(reader.U32(), 1024 * 1024, "trace snapshot data");
             snapshots.Add(new TraceSnapshot(snapshotAddress, vmaStart, vmaEnd, requested, bytesRead, status, permissions, path, reader.Bytes(dataLength)));
         }
-        return new TraceEvent(sequence, timestamp, pid, tid, processStart, breakpointId, address, pc, sp, stopReason, gap, registers, pstate, snapshots);
+        return new TraceEvent(sequence, timestamp, pid, tid, processStart, breakpointId, address, pc, sp, stopReason, gap, registers, pstate, tpidrEl0, snapshots);
     }
 
     public async Task ResumeBreakpointAsync(
@@ -582,6 +584,24 @@ internal sealed class DebugSession : IAsyncDisposable
             catch { }
             return;
         }
+        if (frame.Command == WireCommand.LifecycleEvent)
+        {
+            try
+            {
+                var reader = new WireReader(frame.Payload);
+                var sequence = reader.U64();
+                var timestampNs = reader.U64();
+                var pid = reader.I32();
+                var tid = reader.I32();
+                var reason = (LifecycleReason)reader.U32();
+                var processStart = reader.U64();
+                reader.Done();
+                _lastEventSequence = sequence;
+                LifecycleEvent?.Invoke(new LifecycleEvent(sequence, timestampNs, pid, tid, reason, processStart));
+            }
+            catch { }
+            return;
+        }
         if (frame.Command != WireCommand.BreakpointHit) return;
         try
         {
@@ -626,11 +646,18 @@ internal sealed class DebugSession : IAsyncDisposable
         if (reader.Remaining >= 8)
             general.Add(new RegisterValue("通用", "PSTATE", Formatters.Hex(reader.U64()), "processor state"));
 
-        var extended = new List<RegisterValue>
-        {
-            new("浮点", "V0-V31/FPSR/FPCR", "未捕获", "需要后端在安全上下文保存 fpsimd"),
-            new("系统", "EL0/线程系统寄存器", "未捕获", "需要后端显式读取并扩展事件协议"),
-        };
+        var extended = new List<RegisterValue>();
+
+        // TPIDR_EL0 is read by the kernel and shipped since ABI v9. When a
+        // mismatched older bridge omits it, report unavailable per-item.
+        if ((flags & 0x2u) != 0 && reader.Remaining >= 8)
+            extended.Add(new RegisterValue("系统", "TPIDR_EL0", Formatters.Hex(reader.U64()), "task_user_tls"));
+        else
+            extended.Add(new RegisterValue("系统", "TPIDR_EL0", "未捕获", "内核/桥接未提供 TPIDR_EL0"));
+
+        extended.Add(new RegisterValue("系统", "TPIDRRO_EL0", "未捕获", "内核不维护用户 TPIDRRO_EL0"));
+        extended.Add(new RegisterValue("浮点", "V0-V31/FPSR/FPCR", "未捕获", "需要后端在安全上下文保存 fpsimd"));
+
         return (general, extended);
     }
 

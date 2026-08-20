@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/task_work.h>
 #include <asm/debug-monitors.h>
+#include <asm/processor.h>
 #include <asm/ptrace.h>
 #include "akdbg_internal.h"
 
@@ -103,13 +104,17 @@ static void akdbg_capture_event(struct akdbg_breakpoint *slot,
 	event->tid = task_pid_nr(current);
 	event->handle = slot->handle;
 	event->type = slot->type;
-	event->reg_flags = AKDBG_EVENT_REGS_GP;
+	event->reg_flags = AKDBG_EVENT_REGS_GP | AKDBG_EVENT_REGS_TPIDR;
 	event->event_flags = slot->base_event_flags;
 	event->rule_handle = slot->rule_handle;
 	event->stop_reason = slot->stop_reason;
 	for (index = 0; index < AKDBG_GP_REG_COUNT; index++)
 		event->regs[index] = regs->regs[index];
 	event->pstate = regs->pstate;
+	/* TPIDR_EL0 is the userspace TLS register; task_user_tls returns a
+	 * pointer to the kernel's per-task copy, so a plain dereference is a
+	 * read-only access that is safe even in NMI context. */
+	event->tpidr_el0 = *task_user_tls(current);
 }
 
 static void akdbg_retire_removed_slot(struct akdbg_breakpoint *slot)
@@ -530,15 +535,97 @@ static int akdbg_single_step_hit(struct pt_regs *regs, unsigned long esr)
 	return ret;
 }
 
+static struct tracepoint *fork_tracepoint;
+static struct tracepoint *exit_tracepoint;
+
+static bool akdbg_tgid_has_breakpoint(pid_t tgid)
+{
+	struct akdbg_breakpoint *slot;
+	bool found = false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(slot, &breakpoints, node) {
+		if (slot->task && task_tgid_nr(slot->task) == tgid) {
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+static void akdbg_push_lifecycle_event(struct task_struct *task, u32 reason)
+{
+	struct akdbg_event event = {
+		.sequence = atomic64_inc_return(&next_sequence),
+		.timestamp_ns = ktime_get_ns(),
+		.event_flags = AKDBG_EVENT_LIFECYCLE,
+		.pid = task_tgid_nr(task),
+		.tid = task_pid_nr(task),
+		.stop_reason = reason,
+	};
+
+	akdbg_event_push(&event);
+}
+
+static void akdbg_fork_probe(void *data, struct task_struct *parent,
+			     struct task_struct *child)
+{
+	(void)data;
+	if (!parent || !child || !parent->mm)
+		return;
+	/* Only report lifecycle for processes we actually instrumented. */
+	if (!akdbg_tgid_has_breakpoint(task_tgid_nr(parent)))
+		return;
+	/* A thread keeps the parent tgid; a new process changes it. */
+	if (task_tgid_nr(child) != task_tgid_nr(parent))
+		return;
+	akdbg_push_lifecycle_event(child, AKDBG_LIFECYCLE_THREAD_CREATE);
+}
+
+static void akdbg_exit_probe(void *data, struct task_struct *task)
+{
+	(void)data;
+	if (!task)
+		return;
+	if (!akdbg_tgid_has_breakpoint(task_tgid_nr(task)))
+		return;
+	akdbg_push_lifecycle_event(task,
+		task_pid_nr(task) == task_tgid_nr(task) ?
+		AKDBG_LIFECYCLE_PROCESS_EXIT : AKDBG_LIFECYCLE_THREAD_EXIT);
+}
+
 int akdbg_breakpoints_init(void)
 {
+	int ret;
+
 	INIT_LIST_HEAD(&akdbg_step_hook.node);
 	akdbg_register_user_step_hook(&akdbg_step_hook);
+
+	fork_tracepoint = akdbg_tracepoint_lookup("sched_process_fork");
+	exit_tracepoint = akdbg_tracepoint_lookup("sched_process_exit");
+	if (!fork_tracepoint || !exit_tracepoint) {
+		pr_err("akdbg: lifecycle tracepoints unavailable\n");
+		return -ENOENT;
+	}
+	ret = akdbg_tracepoint_register(fork_tracepoint, akdbg_fork_probe, NULL);
+	if (ret)
+		return ret;
+	ret = akdbg_tracepoint_register(exit_tracepoint, akdbg_exit_probe, NULL);
+	if (ret) {
+		akdbg_tracepoint_unregister(fork_tracepoint, akdbg_fork_probe, NULL);
+		return ret;
+	}
+	pr_info("akdbg: lifecycle tracepoints registered\n");
 	return 0;
 }
 
 void akdbg_breakpoints_exit(void)
 {
+	if (exit_tracepoint)
+		akdbg_tracepoint_unregister(exit_tracepoint, akdbg_exit_probe, NULL);
+	if (fork_tracepoint)
+		akdbg_tracepoint_unregister(fork_tracepoint, akdbg_fork_probe, NULL);
 	akdbg_unregister_user_step_hook(&akdbg_step_hook);
 }
 

@@ -44,6 +44,7 @@ enum class Command : std::uint16_t {
     BreakpointHit = 0x8001,
     WatchExpired = 0x8002,
     TraceEvent = 0x8003,
+    LifecycleEvent = 0x8004,
 };
 
 #pragma pack(push, 1)

@@ -10,9 +10,11 @@
 
 static_assert(sizeof(void*) == 8, "AKDBG bridge is an ARM64-only binary");
 static_assert(sizeof(unsigned long) == 8, "AKDBG ioctl ABI requires a 64-bit userspace");
-static_assert(AKDBG_ABI_VERSION == 8);
+static_assert(AKDBG_ABI_VERSION == 9);
 static_assert(AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER == (1U << 0));
 static_assert(AKDBG_EVENT_EXTERNAL_DEBUGGER_HANDOFF == (1U << 6));
+static_assert(AKDBG_EVENT_REGS_TPIDR == (1U << 1));
+static_assert(AKDBG_EVENT_REGS_SIMD == (1U << 2));
 
 /* Size checks */
 static_assert(sizeof(akdbg_header) == 16);
@@ -29,7 +31,8 @@ static_assert(sizeof(akdbg_breakpoint_clear) == 24);
 static_assert(sizeof(akdbg_breakpoint_resume) == 24);
 static_assert(sizeof(akdbg_watch_request) == 168);
 static_assert(sizeof(akdbg_watch_clear) == 24);
-static_assert(sizeof(akdbg_event) == 328);
+static_assert(sizeof(akdbg_event) == 336);
+static_assert(sizeof(akdbg_stats) == 32);
 
 /* Offset checks */
 static_assert(offsetof(akdbg_read_memory, user_buffer) == 32);
@@ -59,6 +62,9 @@ static_assert(offsetof(akdbg_event, reg_flags) == 56);
 static_assert(offsetof(akdbg_event, rule_handle) == 64);
 static_assert(offsetof(akdbg_event, regs) == 72);
 static_assert(offsetof(akdbg_event, pstate) == 320);
+static_assert(offsetof(akdbg_event, tpidr_el0) == 328);
+static_assert(offsetof(akdbg_stats, dropped_events) == 16);
+static_assert(offsetof(akdbg_stats, last_sequence) == 24);
 
 /* ioctl size checks */
 static_assert(_IOC_SIZE(AKDBG_IOC_VERSION) == sizeof(akdbg_version));
@@ -74,6 +80,7 @@ static_assert(_IOC_SIZE(AKDBG_IOC_WRITE_MEMORY) == sizeof(akdbg_write_memory));
 static_assert(_IOC_SIZE(AKDBG_IOC_MMAP_INJECT) == sizeof(akdbg_mmap_inject));
 static_assert(_IOC_SIZE(AKDBG_IOC_RESUME_WITH_REGS) == sizeof(akdbg_resume_with_regs));
 static_assert(_IOC_SIZE(AKDBG_IOC_INJECT_FD) == sizeof(akdbg_inject_fd));
+static_assert(_IOC_SIZE(AKDBG_IOC_GET_STATS) == sizeof(akdbg_stats));
 
 /* ioctl value checks */
 static_assert(AKDBG_IOC_VERSION == 0xC018DB01UL);
@@ -85,6 +92,7 @@ static_assert(AKDBG_IOC_CLEAR_BREAKPOINT == 0xC018DB06UL);
 static_assert(AKDBG_IOC_RESUME_BREAKPOINT == 0xC018DB07UL);
 static_assert(AKDBG_IOC_ADD_WATCH == 0xC0A8DB08UL);
 static_assert(AKDBG_IOC_CLEAR_WATCH == 0xC018DB09UL);
+static_assert(AKDBG_IOC_GET_STATS == 0x8020DB0EUL);
 #endif
 
 #endif

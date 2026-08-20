@@ -6,12 +6,14 @@
 #include <linux/types.h>
 
 #define AKDBG_PROTOCOL_MAGIC ((__u64)0x4b444247deadbeefULL)
-#define AKDBG_ABI_VERSION 8
+#define AKDBG_ABI_VERSION 9
 #define AKDBG_IOC_MAGIC 0xDB
 #define AKDBG_MAX_READ (256U * 1024U)
 #define AKDBG_COMM_LEN 16
 #define AKDBG_GP_REG_COUNT 31
 #define AKDBG_EVENT_REGS_GP 0x1U
+#define AKDBG_EVENT_REGS_TPIDR (1U << 1)
+#define AKDBG_EVENT_REGS_SIMD (1U << 2)
 #define AKDBG_EVENT_STOPPED (1U << 0)
 #define AKDBG_EVENT_BREAKPOINT_DISABLED (1U << 1)
 #define AKDBG_EVENT_SINGLE_STEP (1U << 2)
@@ -19,6 +21,7 @@
 #define AKDBG_EVENT_AUTO_RESUMED (1U << 4)
 #define AKDBG_EVENT_WATCH_EXPIRED (1U << 5)
 #define AKDBG_EVENT_EXTERNAL_DEBUGGER_HANDOFF (1U << 6)
+#define AKDBG_EVENT_LIFECYCLE (1U << 7)
 
 #define AKDBG_FEATURE_MEMORY (1U << 0)
 #define AKDBG_FEATURE_PROCESS_INFO (1U << 1)
@@ -49,6 +52,7 @@ enum akdbg_command {
 	AKDBG_CMD_MMAP_INJECT = 11,
 	AKDBG_CMD_RESUME_WITH_REGS = 12,
 	AKDBG_CMD_INJECT_FD = 13,
+	AKDBG_CMD_GET_STATS = 14,
 };
 
 enum akdbg_watch_type {
@@ -61,6 +65,14 @@ enum akdbg_stop_reason {
 	AKDBG_STOP_EXEC = 1,
 	AKDBG_STOP_PROCESS_NAME = 2,
 	AKDBG_STOP_LIBRARY = 3,
+};
+
+/* Lifecycle notifications reuse the stop_reason field with values >= 100 to
+ * avoid colliding with early-attach stop reasons above. */
+enum akdbg_lifecycle_reason {
+	AKDBG_LIFECYCLE_THREAD_CREATE = 100,
+	AKDBG_LIFECYCLE_THREAD_EXIT = 101,
+	AKDBG_LIFECYCLE_PROCESS_EXIT = 102,
 };
 
 #define AKDBG_WATCH_PATTERN_LEN 128
@@ -250,6 +262,18 @@ struct akdbg_event {
 	__u32 stop_reason;
 	__u64 regs[AKDBG_GP_REG_COUNT];
 	__u64 pstate;
+	__u64 tpidr_el0;
+};
+
+/*
+ * Read-only diagnostic counters. dropped_events counts how many events were
+ * overwritten in the ring buffer because the bridge did not drain it in time;
+ * a non-zero value means the sequence numbers alone cannot prove completeness.
+ */
+struct akdbg_stats {
+	struct akdbg_header hdr;
+	__u64 dropped_events;
+	__u64 last_sequence;
 };
 
 #define AKDBG_IOC_VERSION        _IOWR(AKDBG_IOC_MAGIC, 0x01, struct akdbg_version)
@@ -265,5 +289,6 @@ struct akdbg_event {
 #define AKDBG_IOC_MMAP_INJECT    _IOWR(AKDBG_IOC_MAGIC, 0x0B, struct akdbg_mmap_inject)
 #define AKDBG_IOC_RESUME_WITH_REGS _IOWR(AKDBG_IOC_MAGIC, 0x0C, struct akdbg_resume_with_regs)
 #define AKDBG_IOC_INJECT_FD      _IOWR(AKDBG_IOC_MAGIC, 0x0D, struct akdbg_inject_fd)
+#define AKDBG_IOC_GET_STATS      _IOR(AKDBG_IOC_MAGIC, 0x0E, struct akdbg_stats)
 
 #endif

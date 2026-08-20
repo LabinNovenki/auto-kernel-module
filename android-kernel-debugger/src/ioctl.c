@@ -129,6 +129,13 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!ret && copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
 		return ret;
 	}
+	case AKDBG_IOC_GET_STATS: {
+		AKDBG_COPY_IN(struct akdbg_stats, req, uptr, AKDBG_CMD_GET_STATS);
+		akdbg_event_stats(&req.dropped_events, &req.last_sequence);
+		ret = 0;
+		if (copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
+		return ret;
+	}
 	default:
 		return -ENOTTY;
 	}

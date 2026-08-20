@@ -46,3 +46,15 @@ public sealed record KernelDbgTraceSessionOptions(
     KernelDbgTraceCapture? Capture = null,
     string? SessionId = null,
     string? DeviceOutputPath = null);
+
+public sealed record KernelDbgBatchRunOptions(
+    KernelDbgLaunchProfile LaunchProfile,
+    KernelDbgBreakpointSpec[]? Breakpoints = null,
+    KernelDbgTraceCapture? Capture = null,
+    int Runs = 1,
+    int DelayBetweenRunsMs = 500,
+    int MaxEventsPerRun = 1000,
+    int MaxDurationPerRunMs = 30000,
+    int StartupTimeoutSeconds = 30,
+    string? Module = null,
+    string? OutputDirectory = null);

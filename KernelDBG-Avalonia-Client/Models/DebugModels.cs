@@ -205,14 +205,34 @@ public sealed record TraceSnapshot(
 public sealed record TraceEvent(
     ulong Sequence, ulong TimestampNs, int Pid, int Tid, ulong ProcessStartTime,
     uint BreakpointId, ulong Address, ulong Pc, ulong Sp, uint StopReason,
-    bool SequenceGap, IReadOnlyList<ulong> Registers, ulong Pstate,
+    bool SequenceGap, IReadOnlyList<ulong> Registers, ulong Pstate, ulong TpidrEl0,
     IReadOnlyList<TraceSnapshot> Snapshots);
 
 public sealed record TraceSessionStatus(
     bool Active, bool Complete, int EventCount, bool SequenceGap,
-    ulong FirstSequence, ulong LastSequence, string Reason);
+    ulong FirstSequence, ulong LastSequence, string Reason, ulong DroppedEvents);
 
 public sealed record TraceEventPage(int Total, int NextCursor, IReadOnlyList<TraceEvent> Events);
+
+public enum LifecycleReason : uint
+{
+    ThreadCreate = 100,
+    ThreadExit = 101,
+    ProcessExit = 102,
+}
+
+public sealed record LifecycleEvent(
+    ulong Sequence, ulong TimestampNs, int Pid, int Tid,
+    LifecycleReason Reason, ulong ProcessStartTimeTicks)
+{
+    public string ReasonText => Reason switch
+    {
+        LifecycleReason.ThreadCreate => "线程创建",
+        LifecycleReason.ThreadExit => "线程退出",
+        LifecycleReason.ProcessExit => "进程退出",
+        _ => Reason.ToString(),
+    };
+}
 
 /// <summary>
 /// Result of InjectLibraryAsync.  The caller should:

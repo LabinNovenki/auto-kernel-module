@@ -804,6 +804,7 @@ struct TraceEventRecord {
     bool sequence_gap = false;
     std::uint64_t regs[AKDBG_GP_REG_COUNT]{};
     std::uint64_t pstate = 0;
+    std::uint64_t tpidr_el0 = 0;
     std::vector<TraceSnapshot> snapshots;
 };
 
@@ -2169,7 +2170,8 @@ private:
             first_reg = false;
             file << "\"x" << index << "\":" << event.regs[index];
         }
-        file << ",\"pc\":" << event.pc << ",\"pstate\":" << event.pstate << "}"
+        file << ",\"pc\":" << event.pc << ",\"pstate\":" << event.pstate
+             << ",\"tpidr_el0\":" << event.tpidr_el0 << "}"
              << ",\"snapshots\":[";
         for (std::size_t index = 0; index < event.snapshots.size(); ++index) {
             if (index != 0) file << ',';
@@ -2217,6 +2219,7 @@ private:
         record.sp = event.sp;
         record.stop_reason = event.stop_reason;
         record.pstate = event.pstate;
+        record.tpidr_el0 = event.tpidr_el0;
         std::memcpy(record.regs, event.regs, sizeof(event.regs));
         if (trace_.expected_sequence != 0 && event.sequence != trace_.expected_sequence)
             record.sequence_gap = true;
@@ -2317,6 +2320,12 @@ private:
     }
 
     void handle_trace_session_status(const FrameHeader& header) {
+        // Query kernel-side drop counter outside the session lock; ioctl may sleep.
+        std::uint64_t dropped_events = 0;
+        akdbg_stats stats{};
+        initialize_header(stats.hdr, AKDBG_CMD_GET_STATS);
+        if (ioctl(device_fd_, AKDBG_IOC_GET_STATS, &stats) == 0)
+            dropped_events = stats.dropped_events;
         std::lock_guard<std::mutex> lock(trace_mutex_);
         Writer response;
         response.u32(trace_.active ? 1 : 0);
@@ -2326,6 +2335,7 @@ private:
         response.u64(trace_.first_sequence);
         response.u64(trace_.last_sequence);
         response.string(trace_.reason);
+        response.u64(dropped_events);
         send_response(header, 0, response);
     }
 
@@ -2362,6 +2372,7 @@ private:
             for (std::uint32_t reg = 0; reg < AKDBG_GP_REG_COUNT; ++reg)
                 response.u64(event.regs[reg]);
             response.u64(event.pstate);
+            response.u64(event.tpidr_el0);
             response.u32(static_cast<std::uint32_t>(event.snapshots.size()));
             for (const auto& snapshot : event.snapshots) {
                 response.u64(snapshot.address);
@@ -2478,6 +2489,20 @@ private:
                 if (!send_frame(Command::WatchExpired, 0, 0, akdbg::kEventFlag, payload)) break;
                 continue;
             }
+            if (event.event_flags & AKDBG_EVENT_LIFECYCLE) {
+                std::uint64_t start_time = 0;
+                const auto summary = read_process_summary(event.pid);
+                if (summary) start_time = summary->start_time_ticks;
+                Writer payload;
+                payload.u64(event.sequence);
+                payload.u64(event.timestamp_ns);
+                payload.i32(event.pid);
+                payload.i32(event.tid);
+                payload.u32(event.stop_reason);
+                payload.u64(start_time);
+                if (!send_frame(Command::LifecycleEvent, 0, 0, akdbg::kEventFlag, payload)) break;
+                continue;
+            }
             std::uint32_t logical_id = 0;
             std::uint64_t process_start_time = 0;
             {
@@ -2546,6 +2571,7 @@ private:
             for (std::uint32_t index = 0; index < AKDBG_GP_REG_COUNT; ++index)
                 payload.u64(event.regs[index]);
             payload.u64(event.pstate);
+            payload.u64(event.tpidr_el0);
             payload.u32(event.rule_handle);
             payload.u32(event.stop_reason);
             payload.u64(process_start_time);
