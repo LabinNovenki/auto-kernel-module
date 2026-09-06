@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Text.Json;
+using KernelDBG.Avalonia.Client.Models;
 using KernelDBG.Mcp.Server.Runtime;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace KernelDBG.Mcp.Server.Tests;
 
@@ -74,6 +76,120 @@ public sealed class McpServerTests
     }
 
     [Fact]
+    public async Task Wait_stop_rejects_unknown_breakpoint_without_waiting()
+    {
+        await using var host = CreateHost();
+        var elapsed = Stopwatch.StartNew();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            host.WaitForExecutionStopCoreAsync(404, null, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        Assert.Contains("Unknown breakpoint id 404", error.Message);
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(1), $"Unknown ID waited for {elapsed.Elapsed}");
+    }
+
+    [Fact]
+    public async Task Wait_stop_without_breakpoint_returns_any_buffered_stop_with_full_snapshot()
+    {
+        await using var host = CreateHost();
+        var hit = CreateStoppedHit(11, 100, 301);
+        host.TrackActiveBreakpoint(11);
+        host.BufferBreakpointEvent(hit);
+
+        var result = await host.WaitForExecutionStopCoreAsync(
+            null, null, TimeSpan.FromSeconds(30), CancellationToken.None);
+        using var document = JsonDocument.Parse(McpJson.Serialize(KernelDbgAgentHost.ProjectExecutionWait(result)));
+
+        Assert.Equal("stopped", document.RootElement.GetProperty("outcome").GetString());
+        Assert.True(document.RootElement.GetProperty("matched").GetBoolean());
+        var stop = document.RootElement.GetProperty("stop");
+        Assert.Equal("stop:100", stop.GetProperty("stop_id").GetString());
+        Assert.Equal(11u, stop.GetProperty("breakpoint_id").GetUInt32());
+        Assert.Equal("0x0000000000002000", stop.GetProperty("pc").GetString());
+        Assert.Equal("0x0000000000003000", stop.GetProperty("sp").GetString());
+        Assert.Equal("hardware_breakpoint", stop.GetProperty("stop_reason").GetString());
+        Assert.Equal("0x0000000000001234", stop.GetProperty("registers").GetProperty("x0").GetString());
+    }
+
+    [Fact]
+    public async Task Exact_wait_returns_matching_buffered_stop_immediately()
+    {
+        await using var host = CreateHost();
+        host.TrackActiveBreakpoint(12);
+        host.BufferBreakpointEvent(CreateStoppedHit(12, 101, 302));
+        var elapsed = Stopwatch.StartNew();
+
+        var result = await host.WaitForExecutionStopCoreAsync(
+            12, 302, TimeSpan.FromSeconds(30), CancellationToken.None);
+
+        Assert.Equal("stopped", result.Outcome);
+        Assert.Equal(101ul, result.Stop!.Sequence);
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(1), $"Buffered stop waited for {elapsed.Elapsed}");
+    }
+
+    [Fact]
+    public async Task Exact_wait_returns_non_matching_stop_and_buffer_instead_of_empty_wait()
+    {
+        await using var host = CreateHost();
+        host.TrackActiveBreakpoint(20);
+        host.TrackActiveBreakpoint(21);
+        host.BufferBreakpointEvent(CreateStoppedHit(20, 110, 310));
+        var elapsed = Stopwatch.StartNew();
+
+        var result = await host.WaitForExecutionStopCoreAsync(
+            21, null, TimeSpan.FromSeconds(30), CancellationToken.None);
+
+        Assert.Equal("non_matching_stop", result.Outcome);
+        Assert.False(result.Matched);
+        Assert.Single(result.BufferedStops);
+        Assert.Equal(20u, result.BufferedStops[0].LogicalId);
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(1), $"Mismatch waited for {elapsed.Elapsed}");
+    }
+
+    [Fact]
+    public async Task Wait_timeout_is_structured_and_clear_makes_exact_id_unknown()
+    {
+        await using var host = CreateHost();
+        host.TrackActiveBreakpoint(30);
+        var timeout = await host.WaitForExecutionStopCoreAsync(
+            30, null, TimeSpan.FromMilliseconds(20), CancellationToken.None);
+        Assert.Equal("timeout", timeout.Outcome);
+        Assert.Empty(timeout.BufferedStops);
+
+        host.BufferBreakpointEvent(CreateStoppedHit(30, 120, 320));
+        host.UntrackActiveBreakpoint(30);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            host.WaitForExecutionStopCoreAsync(30, null, TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        var retained = await host.WaitForExecutionStopCoreAsync(
+            null, null, TimeSpan.FromSeconds(30), CancellationToken.None);
+        Assert.Equal("stopped", retained.Outcome);
+        Assert.Equal(120ul, retained.Stop!.Sequence);
+    }
+
+    [Fact]
+    public async Task Retired_stop_is_not_redelivered_and_stop_ids_are_event_unique()
+    {
+        await using var host = CreateHost();
+        host.TrackActiveBreakpoint(40);
+        var first = CreateStoppedHit(40, 130, 330);
+        var second = CreateStoppedHit(40, 131, 331);
+        host.BufferBreakpointEvent(first);
+        host.BufferBreakpointEvent(second);
+        Assert.NotEqual(KernelDbgAgentHost.StopId(first), KernelDbgAgentHost.StopId(second));
+
+        host.RetireStopEvent(first);
+        var remaining = await host.WaitForExecutionStopCoreAsync(
+            null, null, TimeSpan.FromSeconds(30), CancellationToken.None);
+        Assert.Equal(131ul, remaining.Stop!.Sequence);
+
+        host.RetireStopEvent(second);
+        var timeout = await host.WaitForExecutionStopCoreAsync(
+            40, null, TimeSpan.FromMilliseconds(20), CancellationToken.None);
+        Assert.Equal("timeout", timeout.Outcome);
+    }
+
+    [Fact]
     public async Task Stdio_server_initializes_and_lists_complete_tool_surface()
     {
         var server = ResolveServerPath();
@@ -88,6 +204,7 @@ public sealed class McpServerTests
                 CreateNoWindow = true,
             },
         };
+        UseIsolatedServerInstance(process.StartInfo);
         Assert.True(process.Start());
         try
         {
@@ -138,6 +255,17 @@ public sealed class McpServerTests
             Assert.Contains("elf_path", required);
             Assert.Contains("start_address", required);
             Assert.Contains("tid", required);
+
+            var waitStop = tools.Single(tool => tool.GetProperty("name").GetString() == "kerneldbg_execution_wait_stop");
+            var waitProperties = waitStop.GetProperty("inputSchema").GetProperty("properties");
+            Assert.True(waitProperties.TryGetProperty("breakpoint_id", out _));
+            Assert.False(waitProperties.TryGetProperty("logical_id", out _));
+            Assert.Contains("Omit breakpoint_id", waitStop.GetProperty("description").GetString());
+
+            var continueStop = tools.Single(tool => tool.GetProperty("name").GetString() == "kerneldbg_execution_continue");
+            var continueProperties = continueStop.GetProperty("inputSchema").GetProperty("properties");
+            Assert.True(continueProperties.TryGetProperty("stop_id", out _));
+            Assert.False(continueProperties.TryGetProperty("logical_id", out _));
         }
         finally
         {
@@ -171,24 +299,25 @@ public sealed class McpServerTests
                 length = 4,
                 all_threads = false,
             });
-            var logicalId = breakpoint.GetProperty("logical_id").GetUInt32();
+            var breakpointId = breakpoint.GetProperty("breakpoint_id").GetUInt32();
             var stopped = await CallToolAsync(process, "kerneldbg_execution_wait_stop", new
             {
-                logical_id = logicalId,
+                breakpoint_id = breakpointId,
                 tid = pid,
                 timeout_seconds = 10,
             });
             Assert.Equal(pid, stopped.GetProperty("tid").GetInt32());
-            await CallToolAsync(process, "kerneldbg_execution_step", new { logical_id = logicalId, tid = pid });
+            var stopId = stopped.GetProperty("stop_id").GetString();
+            await CallToolAsync(process, "kerneldbg_execution_step", new { stop_id = stopId, tid = pid });
             var stepped = await CallToolAsync(process, "kerneldbg_execution_wait_stop", new
             {
-                logical_id = logicalId,
+                breakpoint_id = breakpointId,
                 tid = pid,
                 timeout_seconds = 10,
             });
             Assert.NotEqual(stopped.GetProperty("pc").GetString(), stepped.GetProperty("pc").GetString());
-            await CallToolAsync(process, "kerneldbg_breakpoint_clear", new { logical_id = logicalId });
-            await CallToolAsync(process, "kerneldbg_execution_continue", new { logical_id = logicalId, tid = pid });
+            await CallToolAsync(process, "kerneldbg_breakpoint_clear", new { breakpoint_id = breakpointId });
+            await CallToolAsync(process, "kerneldbg_execution_continue", new { stop_id = stepped.GetProperty("stop_id").GetString(), tid = pid });
             await CallToolAsync(process, "kerneldbg_device_disconnect", new { });
         }
         finally
@@ -301,7 +430,7 @@ public sealed class McpServerTests
             var hit = stopped.GetProperty("hit");
             var tid = hit.GetProperty("tid").GetInt32();
             Assert.True(hit.GetProperty("flags").GetString()!.Contains("EarlyStop", StringComparison.Ordinal));
-            await CallToolAsync(process, "kerneldbg_execution_continue", new { logical_id = logicalId, tid });
+            await CallToolAsync(process, "kerneldbg_execution_continue", new { stop_id = hit.GetProperty("stop_id").GetString(), tid });
             await CallToolAsync(process, "kerneldbg_startup_watch_clear", new { logical_id = logicalId });
             await target.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(0, target.ExitCode);
@@ -329,8 +458,28 @@ public sealed class McpServerTests
                 CreateNoWindow = true,
             },
         };
+        UseIsolatedServerInstance(process.StartInfo);
         Assert.True(process.Start());
         return process;
+    }
+
+    private static void UseIsolatedServerInstance(ProcessStartInfo startInfo)
+        => startInfo.Environment["KERNELDBG_MCP_INSTANCE_MUTEX"] =
+            $@"Local\KernelDBG.Mcp.Server.Tests.{Environment.ProcessId}.{Guid.NewGuid():N}";
+
+    private static KernelDbgAgentHost CreateHost()
+        => new(NullLogger<KernelDbgAgentHost>.Instance);
+
+    private static BreakpointHit CreateStoppedHit(uint breakpointId, ulong sequence, int tid)
+    {
+        RegisterValue[] registers =
+        [
+            new("general", "X0", "0x0000000000001234", "test"),
+            new("general", "PSTATE", "0x0000000060000000", "test"),
+        ];
+        return new BreakpointHit(
+            breakpointId, sequence, sequence * 100, 0x1000, 0x2000, 0x3000,
+            300, tid, BreakpointType.Execute, BreakpointEventFlags.Stopped, false, registers);
     }
 
     private static async Task InitializeProtocolAsync(Process process)

@@ -2,6 +2,16 @@ using KernelDBG.Avalonia.Client.Models;
 
 namespace KernelDBG.Mcp.Server.Runtime;
 
+internal sealed record ExecutionStopWaitResult(
+    string Outcome,
+    uint? RequestedBreakpointId,
+    int? RequestedTid,
+    BreakpointHit? Stop,
+    IReadOnlyList<BreakpointHit> BufferedStops)
+{
+    public bool Matched => Stop is not null;
+}
+
 public sealed partial class KernelDbgAgentHost
 {
     public async Task<BreakpointRecord> SetBreakpointAsync(
@@ -10,22 +20,34 @@ public sealed partial class KernelDbgAgentHost
     {
         EnsureProcessOpen();
         using var operation = EnterExclusiveOperation("breakpoint install");
+        BreakpointRecord result;
         if (tid is null)
-            return await Session.SetBreakpointAsync(address, type, length, allThreads, CancellationToken.None).ConfigureAwait(false);
-        if (type != BreakpointType.Execute || length != 4 || allThreads)
-            throw new InvalidOperationException("A TID-specific breakpoint currently supports only a 4-byte execute breakpoint");
-        var identity = threadStartTime;
-        if (identity is null)
-            identity = (await Session.ListThreadsAsync(cancellationToken).ConfigureAwait(false))
-                .SingleOrDefault(thread => thread.Tid == tid.Value)?.StartTimeTicks
-                ?? throw new InvalidOperationException($"TID {tid} does not belong to the selected process");
-        return await Session.SetThreadBreakpointAsync(tid.Value, identity.Value, address, CancellationToken.None).ConfigureAwait(false);
+            result = await Session.SetBreakpointAsync(address, type, length, allThreads, CancellationToken.None).ConfigureAwait(false);
+        else
+        {
+            if (type != BreakpointType.Execute || length != 4 || allThreads)
+                throw new InvalidOperationException("A TID-specific breakpoint currently supports only a 4-byte execute breakpoint");
+            var identity = threadStartTime;
+            if (identity is null)
+                identity = (await Session.ListThreadsAsync(cancellationToken).ConfigureAwait(false))
+                    .SingleOrDefault(thread => thread.Tid == tid.Value)?.StartTimeTicks
+                    ?? throw new InvalidOperationException($"TID {tid} does not belong to the selected process");
+            result = await Session.SetThreadBreakpointAsync(tid.Value, identity.Value, address, CancellationToken.None).ConfigureAwait(false);
+        }
+        TrackActiveBreakpoint(result.Id);
+        return result;
     }
 
-    public Task<IReadOnlyList<BreakpointRecord>> ListBreakpointsAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<BreakpointRecord>> ListBreakpointsAsync(CancellationToken cancellationToken)
     {
         EnsureProcessOpen();
-        return Session.ListBreakpointsAsync(cancellationToken);
+        var breakpoints = await Session.ListBreakpointsAsync(cancellationToken).ConfigureAwait(false);
+        lock (_eventLock)
+        {
+            _activeBreakpointIds.Clear();
+            foreach (var breakpoint in breakpoints) _activeBreakpointIds.Add(breakpoint.Id);
+        }
+        return breakpoints;
     }
 
     public async Task ClearBreakpointAsync(uint logicalId, CancellationToken cancellationToken)
@@ -33,55 +55,62 @@ public sealed partial class KernelDbgAgentHost
         EnsureProcessOpen();
         using var operation = EnterExclusiveOperation("breakpoint clear");
         await Session.ClearBreakpointAsync(logicalId, CancellationToken.None).ConfigureAwait(false);
+        UntrackActiveBreakpoint(logicalId);
     }
 
-    public async Task ContinueAsync(uint? logicalId, int tid, CancellationToken cancellationToken)
+    public Task<BreakpointHit> ContinueStopAsync(string? stopId, int? tid, CancellationToken cancellationToken)
+        => ResumeStopAsync(stopId, tid, BreakpointResumeAction.Continue, "continue", cancellationToken);
+
+    public Task<BreakpointHit> StepStopAsync(string? stopId, int? tid, CancellationToken cancellationToken)
+        => ResumeStopAsync(stopId, tid, BreakpointResumeAction.SingleStep, "single step", cancellationToken);
+
+    private async Task<BreakpointHit> ResumeStopAsync(
+        string? stopId, int? tid, BreakpointResumeAction action,
+        string operationName, CancellationToken cancellationToken)
     {
         EnsureProcessOpen();
-        var stopId = ResolveStoppedLogicalId(logicalId, tid);
-        using var operation = EnterExclusiveOperation("continue");
-        await Session.ResumeBreakpointAsync(stopId, tid, BreakpointResumeAction.Continue, cancellationToken).ConfigureAwait(false);
-        lock (_eventLock) _stopped.Remove((stopId, tid));
+        var stopped = ResolveStoppedEvent(stopId, tid);
+        using var operation = EnterExclusiveOperation(operationName);
+        await Session.ResumeBreakpointAsync(stopped.LogicalId, stopped.Tid, action, cancellationToken).ConfigureAwait(false);
+        RetireStopEvent(stopped);
+        return stopped;
     }
 
-    public async Task StepAsync(uint? logicalId, int tid, CancellationToken cancellationToken)
-    {
-        EnsureProcessOpen();
-        var stopId = ResolveStoppedLogicalId(logicalId, tid);
-        using var operation = EnterExclusiveOperation("single step");
-        await Session.ResumeBreakpointAsync(stopId, tid, BreakpointResumeAction.SingleStep, cancellationToken).ConfigureAwait(false);
-        lock (_eventLock) _stopped.Remove((stopId, tid));
-    }
-
-    public async Task<BreakpointHit> StepManyAsync(uint? logicalId, int tid, int count, ulong? untilAddress, CancellationToken cancellationToken)
+    public async Task<BreakpointHit> StepManyAsync(
+        string? stopId, int? tid, int count, ulong? untilAddress,
+        CancellationToken cancellationToken)
     {
         EnsureProcessOpen();
         if (count is < 1 or > 1_000) throw new ArgumentOutOfRangeException(nameof(count), "count must be between 1 and 1000");
-        var stopId = ResolveStoppedLogicalId(logicalId, tid);
+        var current = ResolveStoppedEvent(stopId, tid);
         BreakpointHit? last = null;
         for (var index = 0; index < count; index++)
         {
-            await StepAsync(stopId, tid, cancellationToken).ConfigureAwait(false);
-            last = await WaitForStopAsync(stopId, tid, TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+            using (EnterExclusiveOperation("single step"))
+                await Session.ResumeBreakpointAsync(current.LogicalId, current.Tid,
+                    BreakpointResumeAction.SingleStep, cancellationToken).ConfigureAwait(false);
+            RetireStopEvent(current);
+            last = await WaitForStopAsync(current.LogicalId, current.Tid,
+                TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
             if (untilAddress is not null && last.Pc == untilAddress.Value) break;
+            current = last;
         }
         return last ?? throw new InvalidOperationException("No instruction was stepped");
     }
 
-    public async Task ResumeWithRegistersAsync(
-        uint? logicalId, int tid, BreakpointResumeAction action,
+    public async Task<BreakpointHit> ResumeWithRegistersAsync(
+        string? stopId, int? tid, BreakpointResumeAction action,
         IReadOnlyList<ulong>? registers, ulong? pc, ulong? sp, ulong? pstate,
         IReadOnlyDictionary<string, ulong>? registerDelta,
         bool confirmed, CancellationToken cancellationToken)
     {
         EnsureProcessOpen();
         if (!confirmed) throw new InvalidOperationException("Register mutation requires confirm_register_write=true");
-        var stopId = ResolveStoppedLogicalId(logicalId, tid);
+        var stopped = ResolveStoppedEvent(stopId, tid);
         var values = registers?.ToArray();
         ulong? resolvedPc = pc, resolvedSp = sp, resolvedPstate = pstate;
         if (registerDelta is not null)
         {
-            var stopped = GetStoppedHit(stopId, tid);
             var current = stopped.GeneralRegisterRows.ToDictionary(row => row.Name, row => McpJson.Address(row.Value, row.Name), StringComparer.OrdinalIgnoreCase);
             values ??= Enumerable.Range(0, 31).Select(index => current.TryGetValue($"X{index}", out var value) ? value : throw new InvalidOperationException("The stop event does not include a complete general-register snapshot")).ToArray();
             resolvedPc ??= stopped.Pc;
@@ -101,8 +130,10 @@ public sealed partial class KernelDbgAgentHost
         if (values is null || values.Length != 31 || resolvedPc is null || resolvedSp is null || resolvedPstate is null)
             throw new ArgumentException("Provide all registers, pc, sp and pstate, or provide register_delta while the stop snapshot includes registers");
         using var operation = EnterExclusiveOperation("register resume");
-        await Session.ResumeStoppedWithRegistersAsync(stopId, tid, action, values, resolvedPc.Value, resolvedSp.Value, resolvedPstate.Value, CancellationToken.None).ConfigureAwait(false);
-        lock (_eventLock) _stopped.Remove((stopId, tid));
+        await Session.ResumeStoppedWithRegistersAsync(stopped.LogicalId, stopped.Tid, action,
+            values, resolvedPc.Value, resolvedSp.Value, resolvedPstate.Value, CancellationToken.None).ConfigureAwait(false);
+        RetireStopEvent(stopped);
+        return stopped;
     }
 
     public IReadOnlyList<object> GetStops(IEnumerable<string>? registerNames = null)
@@ -110,31 +141,133 @@ public sealed partial class KernelDbgAgentHost
         lock (_eventLock) return _stopped.Values.OrderBy(value => value.Sequence).Select(value => ProjectHit(value, registerNames)).ToArray();
     }
 
-    private uint ResolveStoppedLogicalId(uint? logicalId, int tid)
+    internal void TrackActiveBreakpoint(uint breakpointId)
+    {
+        lock (_eventLock) _activeBreakpointIds.Add(breakpointId);
+    }
+
+    internal void UntrackActiveBreakpoint(uint breakpointId)
+    {
+        lock (_eventLock) _activeBreakpointIds.Remove(breakpointId);
+        SignalEventChanged();
+    }
+
+    internal void RetireStopEvent(BreakpointHit stopped)
     {
         lock (_eventLock)
         {
-            if (logicalId is { } specified)
+            var key = (stopped.LogicalId, stopped.Tid);
+            if (_stopped.TryGetValue(key, out var current) && current.Sequence == stopped.Sequence)
+                _stopped.Remove(key);
+            _events.RemoveAll(hit => hit.IsStopped && hit.LogicalId == stopped.LogicalId &&
+                hit.Tid == stopped.Tid && hit.Sequence <= stopped.Sequence);
+        }
+        SignalEventChanged();
+    }
+
+    private BreakpointHit ResolveStoppedEvent(string? stopId, int? tid)
+    {
+        lock (_eventLock)
+        {
+            var stopped = _stopped.Values.Where(hit => hit.IsStopped).OrderBy(hit => hit.Sequence).ToArray();
+            if (stopId is not null)
             {
-                if (_stopped.ContainsKey((specified, tid))) return specified;
-                throw new InvalidOperationException($"TID {tid} is not stopped for logical_id {specified}");
+                var sequence = ParseStopId(stopId);
+                var exact = stopped.SingleOrDefault(hit => hit.Sequence == sequence)
+                    ?? throw new InvalidOperationException(
+                        $"Unknown stop_id '{stopId}'; current stops: {FormatStopCandidates(stopped)}");
+                if (tid is not null && exact.Tid != tid.Value)
+                    throw new InvalidOperationException(
+                        $"stop_id '{stopId}' belongs to TID {exact.Tid}, not TID {tid.Value}");
+                return exact;
             }
-            var matches = _stopped.Values.Where(hit => hit.Tid == tid).Select(hit => hit.LogicalId).Distinct().ToArray();
+
+            var matches = tid is null ? stopped : stopped.Where(hit => hit.Tid == tid.Value).ToArray();
             return matches.Length switch
             {
                 1 => matches[0],
+                0 when tid is null => throw new InvalidOperationException("No thread is currently stopped by KernelDBG"),
                 0 => throw new InvalidOperationException($"TID {tid} is not currently stopped by KernelDBG"),
-                _ => throw new InvalidOperationException($"TID {tid} has multiple stopped events; specify logical_id"),
+                _ => throw new InvalidOperationException(
+                    $"Multiple STOPPED events are available; specify stop_id. Candidates: {FormatStopCandidates(matches)}"),
             };
         }
     }
 
-    private BreakpointHit GetStoppedHit(uint logicalId, int tid)
+    private static ulong ParseStopId(string stopId)
+    {
+        const string prefix = "stop:";
+        if (!stopId.StartsWith(prefix, StringComparison.Ordinal) ||
+            !ulong.TryParse(stopId[prefix.Length..], out var sequence))
+            throw new ArgumentException("stop_id must be the opaque 'stop:<sequence>' string returned by a STOPPED snapshot", nameof(stopId));
+        return sequence;
+    }
+
+    private static string FormatStopCandidates(IEnumerable<BreakpointHit> stops)
+        => string.Join(", ", stops.Select(hit => $"{StopId(hit)}(TID {hit.Tid})"));
+
+    internal async Task<ExecutionStopWaitResult> WaitForExecutionStopAsync(
+        uint? breakpointId, int? tid, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        EnsureProcessOpen();
+        return await WaitForExecutionStopCoreAsync(breakpointId, tid, timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async Task<ExecutionStopWaitResult> WaitForExecutionStopCoreAsync(
+        uint? breakpointId, int? tid, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            Task changed;
+            lock (_eventLock)
+            {
+                if (breakpointId is { } requested && !_activeBreakpointIds.Contains(requested))
+                    throw new InvalidOperationException(
+                        $"Unknown breakpoint id {requested}; it does not exist or has been cleared");
+
+                var buffered = _stopped.Values.Where(hit => hit.IsStopped)
+                    .OrderBy(hit => hit.Sequence).ToArray();
+                var match = buffered.FirstOrDefault(hit =>
+                    (breakpointId is null || hit.LogicalId == breakpointId.Value) &&
+                    (tid is null || hit.Tid == tid.Value));
+                if (match is not null)
+                {
+                    _events.RemoveAll(hit => hit.IsStopped && hit.Sequence == match.Sequence);
+                    return new ExecutionStopWaitResult(
+                        "stopped", breakpointId, tid, match, buffered);
+                }
+                if (buffered.Length != 0)
+                    return new ExecutionStopWaitResult(
+                        "non_matching_stop", breakpointId, tid, null, buffered);
+                changed = _eventChanged.Task;
+            }
+
+            var remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                return SnapshotExecutionWaitTimeout(breakpointId, tid);
+            try
+            {
+                await changed.WaitAsync(remaining, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return SnapshotExecutionWaitTimeout(breakpointId, tid);
+            }
+        }
+    }
+
+    private ExecutionStopWaitResult SnapshotExecutionWaitTimeout(uint? breakpointId, int? tid)
     {
         lock (_eventLock)
-            return _stopped.TryGetValue((logicalId, tid), out var hit)
-                ? hit
-                : throw new InvalidOperationException($"TID {tid} is not stopped for logical_id {logicalId}");
+        {
+            if (breakpointId is { } requested && !_activeBreakpointIds.Contains(requested))
+                throw new InvalidOperationException(
+                    $"Unknown breakpoint id {requested}; it does not exist or has been cleared");
+            return new ExecutionStopWaitResult(
+                "timeout", breakpointId, tid, null,
+                _stopped.Values.Where(hit => hit.IsStopped).OrderBy(hit => hit.Sequence).ToArray());
+        }
     }
 
     public async Task<BreakpointHit> WaitForStopAsync(uint? logicalId, int? tid, TimeSpan timeout, CancellationToken cancellationToken)

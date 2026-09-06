@@ -1,0 +1,1 @@
+Get-Process -Name 'KernelDBG.Mcp.Server' -ErrorAction SilentlyContinue | Stop-Process -Force

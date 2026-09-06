@@ -15,6 +15,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     private readonly object _eventLock = new();
     private readonly List<BreakpointHit> _events = [];
     private readonly Dictionary<(uint LogicalId, int Tid), BreakpointHit> _stopped = [];
+    private readonly HashSet<uint> _activeBreakpointIds = [];
     private readonly List<LifecycleEvent> _lifecycleEvents = [];
     private TaskCompletionSource<bool> _eventChanged = NewEventSignal();
     private readonly ConcurrentDictionary<string, MemorySearchSnapshot> _searches = new();
@@ -170,7 +171,11 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
             _process = await Session.OpenProcessAsync(pid, expected.Value, cancellationToken).ConfigureAwait(false);
             _targetLossReason = null;
             _targetLossTime = null;
-            lock (_eventLock) _events.RemoveAll(hit => !hit.IsStopped || hit.Pid != pid);
+            lock (_eventLock)
+            {
+                _events.RemoveAll(hit => !hit.IsStopped || hit.Pid != pid);
+                _activeBreakpointIds.Clear();
+            }
             _searches.Clear();
             return _process;
         }
@@ -259,11 +264,20 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     }
 
     private void OnBreakpointHit(BreakpointHit hit)
+        => BufferBreakpointEvent(hit);
+
+    internal void BufferBreakpointEvent(BreakpointHit hit)
     {
         lock (_eventLock)
         {
             if (hit.IsStopped) _stopped[(hit.LogicalId, hit.Tid)] = hit;
-            if (hit.IsAutoResumed || hit.IsExternalDebuggerHandoff) _stopped.Remove((hit.LogicalId, hit.Tid));
+            if (hit.IsAutoResumed || hit.IsExternalDebuggerHandoff)
+            {
+                _stopped.Remove((hit.LogicalId, hit.Tid));
+                _events.RemoveAll(buffered => buffered.IsStopped &&
+                    buffered.LogicalId == hit.LogicalId && buffered.Tid == hit.Tid &&
+                    buffered.Sequence <= hit.Sequence);
+            }
             _events.Add(hit);
             if (_events.Count > MaximumBufferedEvents) _events.RemoveRange(0, _events.Count - MaximumBufferedEvents);
         }
@@ -314,6 +328,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
         {
             _events.Clear();
             _stopped.Clear();
+            _activeBreakpointIds.Clear();
             _lifecycleEvents.Clear();
         }
         _targetLossReason = "调试桥连接已断开；目标执行状态未知，已使本地停止事件失效";
@@ -333,6 +348,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
         {
             _events.Clear();
             _stopped.Clear();
+            _activeBreakpointIds.Clear();
         }
         _targetLossReason = $"PID {process.Pid} ({process.Name}): {reason}";
         _targetLossTime = DateTimeOffset.Now;
@@ -360,7 +376,13 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
         _targetLossReason = null;
         _targetLossTime = null;
         _searches.Clear();
-        lock (_eventLock) { _events.Clear(); _stopped.Clear(); _lifecycleEvents.Clear(); }
+        lock (_eventLock)
+        {
+            _events.Clear();
+            _stopped.Clear();
+            _activeBreakpointIds.Clear();
+            _lifecycleEvents.Clear();
+        }
     }
 
     private void ThrowIfDisposed()

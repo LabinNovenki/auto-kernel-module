@@ -80,19 +80,41 @@ MCP Server 的 stdout 只输出 MCP JSON-RPC，日志全部写入 stderr。
 4. `kerneldbg_process_list`
 5. `kerneldbg_process_open`
 6. `kerneldbg_thread_list`、`kerneldbg_memory_regions`
-7. `kerneldbg_breakpoint_set`
-8. `kerneldbg_execution_wait_stop`
-9. `kerneldbg_memory_read`、`kerneldbg_disassemble`
-10. `kerneldbg_execution_step_n`（优先用于有限批量单步）或 `kerneldbg_execution_step` / `kerneldbg_execution_continue`
-11. `kerneldbg_device_disconnect`
+7. `kerneldbg_breakpoint_set`，保存返回的 `breakpoint_id`
+8. 如果启动流程已经暂停，使用该停止快照的 `stop_id` 调用 `kerneldbg_execution_continue`
+9. 调用 `kerneldbg_execution_wait_stop()` 等待任意断点，或传 `breakpoint_id` 精确等待某条规则
+10. `kerneldbg_memory_read`、`kerneldbg_disassemble`
+11. 使用当前停止快照的 `stop_id` 调用 `kerneldbg_execution_step_n`、`kerneldbg_execution_step` 或 `kerneldbg_execution_continue`
+12. `kerneldbg_device_disconnect`
+
+执行控制使用两种刻意分离的 ID：
+
+- `breakpoint_id` 标识一条断点规则，只用于 `breakpoint_list/clear` 和 `execution_wait_stop` 的精确筛选。
+- `stop_id` 标识一次具体的 STOPPED 事件（格式为不透明字符串 `stop:<sequence>`），只用于 `continue/step/step_n/resume_registers`。
+- `logical_id` 仅作为旧响应字段兼容保留，不能再作为上述 execution 工具的输入；启动监听工具仍使用自身的 `logical_id`。
+
+`kerneldbg_execution_wait_stop` 不传 `breakpoint_id` 时匹配下一个任意 STOPPED 事件，显式传入时才精确匹配。命中会直接返回 `stop_id`、PC、SP、停止原因和完整的已捕获寄存器快照。等待期间若其他断点先停止，则立即返回 `outcome="non_matching_stop"`；纯超时返回 `outcome="timeout"`。两者都不是空的超时异常，而会在 `buffered_stops` 中内联当前全部停止快照。
+
+不存在或已清除的显式 `breakpoint_id` 会立即返回 `Unknown breakpoint id`，不会等待超时。清除断点并不会恢复已经停下来的线程：此时不能再用旧 `breakpoint_id` 精确等待，但仍可用无筛选的 `execution_wait_stop()` 取得保留的 `stop_id`，随后明确 `continue(stop_id)`。
+
+一个标准的“启动后暂停并继续到断点”序列如下：
+
+```text
+startup_launch_and_wait -> stop_id=startupStop
+breakpoint_set          -> breakpoint_id=bp
+execution_continue(stop_id=startupStop)
+execution_wait_stop()                     # 任意下一次停止
+# 或 execution_wait_stop(breakpoint_id=bp) # 只接受 bp
+execution_continue(stop_id=<wait 返回的 stop_id>)
+```
 
 ### 4.2.1 低 token / 低往返调用
 
 - `kerneldbg_status` 默认不返回重复的连接元数据；需要时传 `include_connection=true`。
-- `kerneldbg_execution_wait_stop`、`kerneldbg_execution_stops` 和 `kerneldbg_startup_wait` 默认不返回全寄存器；传 `registers=["x0","x1","pstate"]` 仅返回所需字段，`pc`、`sp` 始终位于顶层。
+- `kerneldbg_execution_wait_stop` 命中、超时和非匹配响应中的停止快照默认包含全部已捕获通用寄存器；传 `registers=["x0","x1","pstate"]` 可裁剪字段。`kerneldbg_execution_stops` 和 `kerneldbg_startup_wait` 仍默认使用紧凑投影，`pc`、`sp` 始终位于顶层。
 - `kerneldbg_memory_read` 通过 `format="hex"|"ascii"|"base64"` 只返回一种编码，默认 `hex`。
 - `kerneldbg_disassemble` 默认只返回 `address`、`mnemonic`、`operands`；通过 `fields` 按需加入 `bytes` 或冗余的 `instruction`。
-- `kerneldbg_execution_step_n(tid, count, until_address?)` 在一次调用中完成多次真实单步并返回最终停止事件。
+- `kerneldbg_execution_step_n(stop_id, count, until_address?)` 在一次调用中完成多次真实单步并返回最终停止事件。
 - `kerneldbg_execution_continue` 本身是非阻塞提交；仅在预计会命中断点时调用 `kerneldbg_execution_wait_stop`。
 - `kerneldbg_execution_resume_registers` 优先使用 `register_delta={"x0":"0x...","pc":"0x..."}`；前一次停止事件必须通过 `registers` 返回完整的 `x0..x30,pstate` 快照，旧版全量参数仍兼容。
 
@@ -148,15 +170,15 @@ Trace 会推进真实线程状态，因此必须设置 `confirm_execution=true`�
 
 | 工具 | 说明 |
 |---|---|
-| `kerneldbg_breakpoint_set` | 执行/写/读写硬件断点；支持精确 TID |
-| `kerneldbg_breakpoint_list` | 列出逻辑断点 |
-| `kerneldbg_breakpoint_clear` | 清除断点；已停线程仍保持停止 |
-| `kerneldbg_execution_wait_stop` | 等待下一次停止事件 |
-| `kerneldbg_execution_stops` | 查看所有当前停止线程 |
-| `kerneldbg_execution_step` | 非阻塞硬件单步一条指令 |
-| `kerneldbg_execution_step_n` | 一次调用完成 1..1000 条单步，可按目标 PC 提前停止 |
-| `kerneldbg_execution_continue` | 非阻塞继续并自动越过/重装断点；`logical_id` 可省略 |
-| `kerneldbg_execution_resume_registers` | 支持 `register_delta` 增量修改 GP/PC/SP/NZCV，需要确认 |
+| `kerneldbg_breakpoint_set` | 执行/写/读写硬件断点；返回规则级 `breakpoint_id`，支持精确 TID |
+| `kerneldbg_breakpoint_list` | 列出断点规则及其 `breakpoint_id` |
+| `kerneldbg_breakpoint_clear` | 按 `breakpoint_id` 清除规则；已停线程仍保持停止 |
+| `kerneldbg_execution_wait_stop` | 缺省匹配任意停止，`breakpoint_id` 精确筛选；命中和诊断均内联完整快照 |
+| `kerneldbg_execution_stops` | 查看所有当前停止线程及其 `stop_id` |
+| `kerneldbg_execution_step` | 按一次停止事件的 `stop_id` 非阻塞单步一条指令 |
+| `kerneldbg_execution_step_n` | 按 `stop_id` 完成 1..1000 条单步，可按目标 PC 提前停止 |
+| `kerneldbg_execution_continue` | 按 `stop_id` 非阻塞继续并自动越过/重装断点；仅有一个停止时可省略 |
+| `kerneldbg_execution_resume_registers` | 按 `stop_id` 修改 GP/PC/SP/NZCV 后恢复，支持 `register_delta`，需要确认 |
 
 ### 启动监控
 

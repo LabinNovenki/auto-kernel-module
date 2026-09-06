@@ -8,7 +8,7 @@ namespace KernelDBG.Mcp.Server.Tools;
 [McpServerToolType]
 public static class DebugTools
 {
-    [McpServerTool, Description("Install a task-bound ARM64 hardware breakpoint/watchpoint. Use tid for an exact thread; all_threads expands to current threads only.")]
+    [McpServerTool, Description("Install a task-bound ARM64 hardware breakpoint/watchpoint and return its breakpoint_id. Use tid for an exact thread; all_threads expands to current threads only.")]
     public static async Task<string> kerneldbg_breakpoint_set(
         KernelDbgAgentHost host,
         [Description("Decimal or 0x-prefixed target address.")] string address,
@@ -27,81 +27,97 @@ public static class DebugTools
         return McpJson.Serialize(ProjectBreakpoint(result));
     }
 
-    [McpServerTool, Description("List logical hardware breakpoints currently registered by this MCP session.")]
+    [McpServerTool, Description("List hardware breakpoint rules and their canonical breakpoint_id values for this MCP session.")]
     public static async Task<string> kerneldbg_breakpoint_list(KernelDbgAgentHost host, CancellationToken cancellationToken = default)
         => McpJson.Serialize((await host.ListBreakpointsAsync(cancellationToken)).Select(ProjectBreakpoint));
 
-    [McpServerTool, Description("Remove a logical breakpoint. If a thread is already stopped on it, the stop is retained until continue/step.")]
+    [McpServerTool, Description("Remove a breakpoint rule by breakpoint_id. If a thread is already stopped, its separate stop_id remains resumable until continue/step.")]
     public static async Task<string> kerneldbg_breakpoint_clear(
         KernelDbgAgentHost host,
-        uint logical_id,
+        [Description("The breakpoint_id returned by kerneldbg_breakpoint_set/list; this is not a stop_id.")] uint breakpoint_id,
         CancellationToken cancellationToken = default)
     {
-        await host.ClearBreakpointAsync(logical_id, cancellationToken);
-        return McpJson.Serialize(new { logical_id, cleared = true });
+        await host.ClearBreakpointAsync(breakpoint_id, cancellationToken);
+        return McpJson.Serialize(new { breakpoint_id, cleared = true });
     }
 
-    [McpServerTool, Description("Wait for the next matching STOPPED event. registers is an optional exact field filter (for example [\"x0\",\"x1\",\"pc\",\"sp\"]). Omit it for the compact response.")]
+    [McpServerTool, Description("Wait for a current or future STOPPED event. Omit breakpoint_id to match any stop; provide it only for an exact active breakpoint rule. A match includes stop_id, PC/SP, stop reason and the captured registers. Timeout or another breakpoint stopping returns immediately as a structured response with buffered_stops. Standard sequence: startup_launch_and_wait -> breakpoint_set -> execution_continue(stop_id) -> execution_wait_stop().")]
     public static async Task<string> kerneldbg_execution_wait_stop(
         KernelDbgAgentHost host,
-        uint? logical_id = null,
+        [Description("Optional breakpoint rule filter. Omitted means any STOPPED event; explicit means exact match. Never pass a stop_id here.")] uint? breakpoint_id = null,
         int? tid = null,
-        [Description("Optional register names: x0..x30 and pstate. PC and SP are always top-level fields.")] string[]? registers = null,
+        [Description("Optional register field filter (x0..x30, pstate). Omit it to return the complete captured snapshot. PC and SP are always top-level fields.")] string[]? registers = null,
         [Description("Timeout in seconds, 1..600.")] int timeout_seconds = 30,
         CancellationToken cancellationToken = default)
     {
         timeout_seconds = Math.Clamp(timeout_seconds, 1, 600);
-        var hit = await host.WaitForStopAsync(logical_id, tid, TimeSpan.FromSeconds(timeout_seconds), cancellationToken);
-        return McpJson.Serialize(KernelDbgAgentHost.ProjectHit(hit, registers));
+        var result = await host.WaitForExecutionStopAsync(
+            breakpoint_id, tid, TimeSpan.FromSeconds(timeout_seconds), cancellationToken);
+        return McpJson.Serialize(KernelDbgAgentHost.ProjectExecutionWait(result, registers));
     }
 
     [McpServerTool, Description("Return all threads currently known to be stopped by KernelDBG without consuming events. registers optionally filters snapshots.")]
     public static string kerneldbg_execution_stops(KernelDbgAgentHost host, string[]? registers = null)
         => McpJson.Serialize(host.GetStops(registers));
 
-    [McpServerTool, Description("Non-blocking continue for one stopped TID. logical_id is optional when that TID has exactly one stopped event; call execution_wait_stop later only when a stop is expected.")]
+    [McpServerTool, Description("Non-blocking resume of one current STOPPED event. stop_id identifies the concrete stop snapshot and is never a breakpoint ID. It may be omitted only when tid (or the whole session) has exactly one current stop. After continuing, call execution_wait_stop() without an ID for any next stop, or pass breakpoint_id for an exact rule.")]
     public static async Task<string> kerneldbg_execution_continue(
         KernelDbgAgentHost host,
-        int tid,
-        uint? logical_id = null,
+        [Description("Opaque stop_id returned by wait_stop/startup_wait/execution_stops, for example stop:123. Do not pass breakpoint_id.")] string? stop_id = null,
+        [Description("Optional TID cross-check, or the resolver when stop_id is omitted.")] int? tid = null,
         CancellationToken cancellationToken = default)
     {
-        await host.ContinueAsync(logical_id, tid, cancellationToken);
-        return McpJson.Serialize(new { logical_id, tid, state = "running", wait_required = false, next = "Call kerneldbg_execution_wait_stop only when waiting for an expected stop." });
+        var stopped = await host.ContinueStopAsync(stop_id, tid, cancellationToken);
+        return McpJson.Serialize(new
+        {
+            stop_id = KernelDbgAgentHost.StopId(stopped),
+            breakpoint_id = stopped.IsEarlyStop ? (uint?)null : stopped.LogicalId,
+            stopped.Tid,
+            state = "running",
+            wait_required = false,
+            next = "Call kerneldbg_execution_wait_stop() for any expected stop, or pass breakpoint_id for an exact breakpoint rule.",
+        });
     }
 
-    [McpServerTool, Description("Start one non-blocking real ARM64 instruction step. logical_id is optional when TID has one stopped event.")]
+    [McpServerTool, Description("Start one non-blocking real ARM64 instruction step from a concrete stop_id. Omit stop_id only when the selected TID/session has exactly one current stop.")]
     public static async Task<string> kerneldbg_execution_step(
         KernelDbgAgentHost host,
-        int tid,
-        uint? logical_id = null,
+        string? stop_id = null,
+        int? tid = null,
         CancellationToken cancellationToken = default)
     {
-        await host.StepAsync(logical_id, tid, cancellationToken);
-        return McpJson.Serialize(new { logical_id, tid, state = "single_stepping", next = "kerneldbg_execution_wait_stop" });
+        var stopped = await host.StepStopAsync(stop_id, tid, cancellationToken);
+        return McpJson.Serialize(new
+        {
+            stop_id = KernelDbgAgentHost.StopId(stopped),
+            breakpoint_id = stopped.IsEarlyStop ? (uint?)null : stopped.LogicalId,
+            stopped.Tid,
+            state = "single_stepping",
+            next = "kerneldbg_execution_wait_stop()",
+        });
     }
 
     [McpServerTool, Description("Execute 1..1000 real ARM64 instructions and return the final stop in one call. Optionally stop early when PC reaches until_address.")]
     public static async Task<string> kerneldbg_execution_step_n(
         KernelDbgAgentHost host,
-        int tid,
         int count = 1,
-        uint? logical_id = null,
+        string? stop_id = null,
+        int? tid = null,
         [Description("Optional decimal or 0x PC that ends the batch early.")] string? until_address = null,
         [Description("Optional register names included in final stop snapshot.")] string[]? registers = null,
         CancellationToken cancellationToken = default)
     {
         ulong? until = string.IsNullOrWhiteSpace(until_address) ? null : McpJson.Address(until_address, nameof(until_address));
-        var hit = await host.StepManyAsync(logical_id, tid, count, until, cancellationToken);
+        var hit = await host.StepManyAsync(stop_id, tid, count, until, cancellationToken);
         return McpJson.Serialize(new { steps_requested = count, stopped_early = until is not null && hit.Pc == until, hit = KernelDbgAgentHost.ProjectHit(hit, registers) });
     }
 
     [McpServerTool, Description("Resume a stopped TID after changing registers. Use register_delta ({x0: \"0x...\", pc: \"0x...\"}) to change only fields from the stopped snapshot; legacy full registers/pc/sp/pstate remains supported. Requires confirm_register_write=true.")]
     public static async Task<string> kerneldbg_execution_resume_registers(
         KernelDbgAgentHost host,
-        int tid,
         [Description("continue or single_step.")] string action,
-        uint? logical_id = null,
+        string? stop_id = null,
+        int? tid = null,
         [Description("Legacy: exactly 31 decimal or 0x values for X0..X30.")] string[]? registers = null,
         string? pc = null,
         string? sp = null,
@@ -119,12 +135,19 @@ public static class DebugTools
             "single_step" or "step" => BreakpointResumeAction.SingleStep,
             _ => throw new ArgumentException("action must be continue or single_step", nameof(action)),
         };
-        await host.ResumeWithRegistersAsync(logical_id, tid, parsedAction, values,
+        var stopped = await host.ResumeWithRegistersAsync(stop_id, tid, parsedAction, values,
             string.IsNullOrWhiteSpace(pc) ? null : McpJson.Address(pc, nameof(pc)),
             string.IsNullOrWhiteSpace(sp) ? null : McpJson.Address(sp, nameof(sp)),
             string.IsNullOrWhiteSpace(pstate) ? null : McpJson.Address(pstate, nameof(pstate)),
             delta, confirm_register_write, cancellationToken);
-        return McpJson.Serialize(new { logical_id, tid, action = parsedAction.ToString(), delta = delta?.Keys.Order() });
+        return McpJson.Serialize(new
+        {
+            stop_id = KernelDbgAgentHost.StopId(stopped),
+            breakpoint_id = stopped.IsEarlyStop ? (uint?)null : stopped.LogicalId,
+            stopped.Tid,
+            action = parsedAction.ToString(),
+            delta = delta?.Keys.Order(),
+        });
     }
 
     [McpServerTool, Description("Add a one-shot startup watch. Types: exec basename, process_name, or executable library mapping. On match the target TID stops before returning to user mode.")]
@@ -198,7 +221,8 @@ public static class DebugTools
 
     private static object ProjectBreakpoint(BreakpointRecord value) => new
     {
-        logical_id = value.Id,
+        breakpoint_id = value.Id,
+        logical_id = value.Id, // Legacy response alias; new calls must use breakpoint_id.
         address = McpJson.Hex(value.Address),
         type = value.Type.ToString(),
         value.Length,

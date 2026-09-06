@@ -38,7 +38,18 @@ public sealed partial class KernelDbgAgentHost
             {
                 var runtime = ResolveBreakpointAddress(spec, regions, out var moduleBase, out var staticAddress);
                 var record = await SetBreakpointAsync(runtime, ParseBreakpointType(spec.Type), spec.Length, spec.AllThreads, null, null, cancellationToken).ConfigureAwait(false);
-                result.Add(new { installed = true, logical_id = record.Id, runtime_address = McpJson.Hex(runtime), static_address = McpJson.Hex(staticAddress), module_base = moduleBase is null ? null : McpJson.Hex(moduleBase.Value), type = record.Type.ToString(), record.Length, all_threads = record.AllThreads });
+                result.Add(new
+                {
+                    installed = true,
+                    breakpoint_id = record.Id,
+                    logical_id = record.Id, // Legacy response alias.
+                    runtime_address = McpJson.Hex(runtime),
+                    static_address = McpJson.Hex(staticAddress),
+                    module_base = moduleBase is null ? null : McpJson.Hex(moduleBase.Value),
+                    type = record.Type.ToString(),
+                    record.Length,
+                    all_threads = record.AllThreads,
+                });
             }
             catch (Exception error) { result.Add(new { installed = false, error = error.Message, address = spec.Address, address_mode = spec.AddressMode, module = spec.Module }); }
         }

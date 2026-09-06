@@ -225,7 +225,13 @@ internal sealed partial class AdbClient
     public async Task CleanupStaleBridgeArtifactsAsync(string serial, CancellationToken cancellationToken = default)
     {
         ValidateSerial(serial);
+        // 精准清理：只有当设备端没有活跃的 bridge 连接时才清理残留。
+        // ConnectionStateGuard 在 bridge 认证成功后写入 kerneldbg_pc_connected
+        // （内容为 PID，进程退出时自动 unlink）。若该 PID 仍存活，说明有活跃会话，
+        // 此时跳过清理，避免误杀其他进程刚部署好的 bridge。
         const string command =
+            "connected_pid=\"$(cat /data/local/tmp/kerneldbg_pc_connected 2>/dev/null)\"; " +
+            "if [ -n \"$connected_pid\" ] && [ -d \"/proc/$connected_pid\" ]; then exit 0; fi; " +
             "for file in /data/local/tmp/akdbg-bridge-*.pid; do " +
             "[ -f \"$file\" ] || continue; " +
             "pid=\"$(cat \"$file\" 2>/dev/null)\"; " +
@@ -234,7 +240,7 @@ internal sealed partial class AdbClient
             "case \"$exe\" in /data/local/tmp/akdbg-bridge-*) kill -TERM \"$pid\" 2>/dev/null || true;; esac; " +
             "done; " +
             "sleep 0.1; " +
-            "rm -f /data/local/tmp/akdbg-bridge-* /data/local/tmp/.akdbg-token-*";
+            "rm -f /data/local/tmp/akdbg-bridge-* /data/local/tmp/.akdbg-token-* /data/local/tmp/.akdbg-bridge.lock /data/local/tmp/kerneldbg_pc_connected";
         try { await RunAsync(["-s", serial, "shell", "su", "-c", QuoteRemote(command)], TimeSpan.FromSeconds(8), cancellationToken); } catch { }
     }
 
