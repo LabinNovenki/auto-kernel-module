@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
+/* Custom build services may ignore Kbuild ccflags-y. Keep every function in
+ * this translation unit safe for task/perf context without borrowing NEON. */
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute push (__attribute__((target("no-neon,no-fp-armv8"))), apply_to = function)
+#endif
 #include <linux/hw_breakpoint.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
@@ -50,6 +55,7 @@ static akdbg_kernel_read_t do_kernel_read;
 static akdbg_kernel_write_t do_kernel_write;
 static akdbg_shmem_file_setup_t do_shmem_file_setup;
 static akdbg_kallsyms_lookup_name_t lookup_symbol;
+static void (*preserve_user_simd)(void);
 
 static unsigned long akdbg_find_kallsyms_lookup_name(void)
 {
@@ -75,6 +81,7 @@ int akdbg_symbols_init(void)
 		return -ENOENT;
 	}
 	lookup_symbol = lookup;
+	preserve_user_simd = (void (*)(void))lookup("fpsimd_preserve_current_state");
 
 	register_task_bp = (akdbg_register_user_hw_breakpoint_t)
 		lookup("register_user_hw_breakpoint");
@@ -126,6 +133,17 @@ int akdbg_symbols_init(void)
 
 	pr_info("akdbg: resolved task breakpoint API\n");
 	return 0;
+}
+
+bool akdbg_simd_available(void)
+{
+	return preserve_user_simd != NULL;
+}
+
+void akdbg_preserve_user_simd(void)
+{
+	if (preserve_user_simd)
+		preserve_user_simd();
 }
 
 struct tracepoint *akdbg_tracepoint_lookup(const char *name)
@@ -257,3 +275,7 @@ struct file *akdbg_shmem_file_setup(const char *name, loff_t size,
 		return ERR_PTR(-ENOSYS);
 	return do_shmem_file_setup(name, size, flags);
 }
+
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute pop
+#endif

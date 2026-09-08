@@ -17,8 +17,6 @@
 #include "uapi/akdbg.h"
 
 #define AKDBG_DEVICE_NAME "akdbg"
-#define AKDBG_MAX_BREAKPOINTS 64
-#define AKDBG_EVENT_CAPACITY 256
 
 struct akdbg_breakpoint {
 	struct list_head node;
@@ -43,6 +41,7 @@ struct akdbg_breakpoint {
 	struct completion step_finished;
 	struct mutex control_lock;
 	refcount_t refs;
+	struct akdbg_stop_simd simd;
 };
 
 int akdbg_authorize_task(struct task_struct *task);
@@ -69,6 +68,12 @@ void akdbg_clear_file_breakpoints(struct file *owner);
 void akdbg_clear_all_breakpoints(void);
 int akdbg_breakpoints_init(void);
 void akdbg_breakpoints_exit(void);
+int akdbg_set_capture_options(u32 flags);
+int akdbg_get_stop_simd(struct file *owner, struct akdbg_stop_simd *request);
+bool akdbg_simd_available(void);
+void akdbg_preserve_user_simd(void);
+int akdbg_group_snapshot(struct file *owner, struct akdbg_group_snapshot *request);
+void akdbg_release_group_snapshot(struct file *owner);
 int akdbg_symbols_init(void);
 int akdbg_tracepoint_register(struct tracepoint *tracepoint, void *probe,
 			      void *data);
@@ -111,5 +116,6 @@ void akdbg_event_stats(u64 *dropped, u64 *sequence);
 ssize_t akdbg_event_read(char __user *buf, size_t count, bool nonblock);
 __poll_t akdbg_event_poll(struct file *file, poll_table *wait);
 void akdbg_events_init(void);
+void akdbg_events_discard(void);
 
 #endif

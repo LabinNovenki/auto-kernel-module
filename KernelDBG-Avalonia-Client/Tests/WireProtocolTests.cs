@@ -117,6 +117,7 @@ public sealed class WireProtocolTests
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var releaseServer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var server = Task.Run(async () =>
         {
             using var client = await listener.AcceptTcpClientAsync();
@@ -137,6 +138,7 @@ public sealed class WireProtocolTests
                 Flags = FrameFlags.Response,
                 Payload = [],
             }));
+            await releaseServer.Task.WaitAsync(TimeSpan.FromSeconds(5));
         });
 
         await using var bridge = new BridgeClient();
@@ -151,6 +153,7 @@ public sealed class WireProtocolTests
 
         await bridge.RequestAsync(WireCommand.Ping, [], TimeSpan.FromSeconds(2));
         Assert.False(closed);
+        releaseServer.TrySetResult();
         await server;
         listener.Stop();
     }

@@ -1,0 +1,10 @@
+[
+  {
+    "replay_failure_id": "replay-run-001-missing-page-01",
+    "trigger": "native-target+0x2000",
+    "requests": [
+      {"base": "x2", "offset": 0, "length": 4096},
+      {"base": "tpidr_el0", "offset": 0, "length": 4096}
+    ]
+  }
+]

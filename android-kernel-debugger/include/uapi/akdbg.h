@@ -6,9 +6,12 @@
 #include <linux/types.h>
 
 #define AKDBG_PROTOCOL_MAGIC ((__u64)0x4b444247deadbeefULL)
-#define AKDBG_ABI_VERSION 9
+#define AKDBG_ABI_VERSION 10
+#define AKDBG_ABI_COMPAT_VERSION 9
 #define AKDBG_IOC_MAGIC 0xDB
 #define AKDBG_MAX_READ (256U * 1024U)
+#define AKDBG_MAX_BREAKPOINTS 64U
+#define AKDBG_EVENT_CAPACITY 256U
 #define AKDBG_COMM_LEN 16
 #define AKDBG_GP_REG_COUNT 31
 #define AKDBG_EVENT_REGS_GP 0x1U
@@ -32,6 +35,11 @@
 #define AKDBG_FEATURE_EXTERNAL_DEBUGGER_HANDOFF (1U << 6)
 #define AKDBG_FEATURE_MEMORY_WRITE (1U << 7)
 #define AKDBG_FEATURE_INJECT (1U << 8)
+#define AKDBG_FEATURE_SIMD_SNAPSHOT (1U << 9)
+#define AKDBG_FEATURE_EXCLUSIVE_OWNER (1U << 10)
+#define AKDBG_FEATURE_GROUP_SNAPSHOT (1U << 11)
+
+#define AKDBG_CAPTURE_SIMD (1U << 0)
 
 #define AKDBG_CLEAR_PRESERVE_STOPPED (1U << 0)
 #define AKDBG_CLEAR_STOP_RETAINED (1U << 1)
@@ -53,6 +61,9 @@ enum akdbg_command {
 	AKDBG_CMD_RESUME_WITH_REGS = 12,
 	AKDBG_CMD_INJECT_FD = 13,
 	AKDBG_CMD_GET_STATS = 14,
+	AKDBG_CMD_SET_CAPTURE_OPTIONS = 15,
+	AKDBG_CMD_GET_STOP_SIMD = 16,
+	AKDBG_CMD_GROUP_SNAPSHOT = 17,
 };
 
 enum akdbg_watch_type {
@@ -276,6 +287,37 @@ struct akdbg_stats {
 	__u64 last_sequence;
 };
 
+/* ABI 10 additive commands. Existing ABI 9 event layout is unchanged. SIMD is
+ * opt-in, read-only, and fetched while the exact handle remains stopped. */
+struct akdbg_capture_options {
+	struct akdbg_header hdr;
+	__u32 flags;
+	__u32 reserved;
+};
+
+struct akdbg_stop_simd {
+	struct akdbg_header hdr;
+	__u32 handle;
+	__u32 flags;
+	__u64 vregs[32][2]; /* little-endian low/high 64-bit halves */
+	__u32 fpsr;
+	__u32 fpcr;
+};
+
+/* Bounded, best-effort group stop. The file owner must release it explicitly;
+ * the kernel also sends SIGCONT on owner close or lease expiration. */
+#define AKDBG_GROUP_PAUSE 1U
+#define AKDBG_GROUP_RESUME 2U
+#define AKDBG_GROUP_QUERY 3U
+#define AKDBG_GROUP_ACTIVE 1U
+struct akdbg_group_snapshot {
+	struct akdbg_header hdr;
+	__s32 pid;
+	__u32 action;
+	__u32 timeout_ms; /* 10..2000; never an indefinite group stop */
+	__u32 flags;
+};
+
 #define AKDBG_IOC_VERSION        _IOWR(AKDBG_IOC_MAGIC, 0x01, struct akdbg_version)
 #define AKDBG_IOC_READ_MEMORY    _IOWR(AKDBG_IOC_MAGIC, 0x02, struct akdbg_read_memory)
 #define AKDBG_IOC_QUERY_PROCESS  _IOWR(AKDBG_IOC_MAGIC, 0x03, struct akdbg_process_info)
@@ -290,5 +332,8 @@ struct akdbg_stats {
 #define AKDBG_IOC_RESUME_WITH_REGS _IOWR(AKDBG_IOC_MAGIC, 0x0C, struct akdbg_resume_with_regs)
 #define AKDBG_IOC_INJECT_FD      _IOWR(AKDBG_IOC_MAGIC, 0x0D, struct akdbg_inject_fd)
 #define AKDBG_IOC_GET_STATS      _IOR(AKDBG_IOC_MAGIC, 0x0E, struct akdbg_stats)
+#define AKDBG_IOC_SET_CAPTURE_OPTIONS _IOW(AKDBG_IOC_MAGIC, 0x0F, struct akdbg_capture_options)
+#define AKDBG_IOC_GET_STOP_SIMD _IOWR(AKDBG_IOC_MAGIC, 0x10, struct akdbg_stop_simd)
+#define AKDBG_IOC_GROUP_SNAPSHOT _IOWR(AKDBG_IOC_MAGIC, 0x11, struct akdbg_group_snapshot)
 
 #endif

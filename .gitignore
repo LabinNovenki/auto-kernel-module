@@ -39,6 +39,7 @@ kernel-headers/
 
 # 生成的二进制目录
 generated/
+.trace-test-bin/
 
 # ============================================================
 # Android / Gradle

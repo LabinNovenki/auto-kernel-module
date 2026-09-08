@@ -10,7 +10,10 @@
 
 static_assert(sizeof(void*) == 8, "AKDBG bridge is an ARM64-only binary");
 static_assert(sizeof(unsigned long) == 8, "AKDBG ioctl ABI requires a 64-bit userspace");
-static_assert(AKDBG_ABI_VERSION == 9);
+static_assert(AKDBG_ABI_VERSION == 10);
+static_assert(sizeof(akdbg_capture_options) == 24);
+static_assert(sizeof(akdbg_stop_simd) == 544);
+static_assert(offsetof(akdbg_stop_simd, vregs) == 24);
 static_assert(AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER == (1U << 0));
 static_assert(AKDBG_EVENT_EXTERNAL_DEBUGGER_HANDOFF == (1U << 6));
 static_assert(AKDBG_EVENT_REGS_TPIDR == (1U << 1));

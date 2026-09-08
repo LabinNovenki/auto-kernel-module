@@ -15,6 +15,10 @@ public static class VmTraceTools
     public static async Task<string> kerneldbg_breakpoint_batch_set(KernelDbgAgentHost host, KernelDbgBreakpointSpec[] breakpoints, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.SetBreakpointBatchAsync(breakpoints, cancellationToken));
 
+    [McpServerTool, Description("Report each logical breakpoint's exact/current/future thread scope, covered TID/start-time identities and per-TID installation failures.")]
+    public static async Task<string> kerneldbg_breakpoint_coverage(KernelDbgAgentHost host, CancellationToken cancellationToken = default)
+        => McpJson.Serialize(await host.VmBreakpointCoverageAsync(cancellationToken));
+
     [McpServerTool, Description("Create a bridge-hosted continuous trace session. The bridge captures registers and optional register-based memory snapshots, then automatically continues without client polling. One session runs at a time.")]
     public static async Task<string> kerneldbg_trace_session_create(KernelDbgAgentHost host, KernelDbgTraceSessionOptions options, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.StartVmTraceAsync(options, cancellationToken));
@@ -23,19 +27,20 @@ public static class VmTraceTools
     public static async Task<string> kerneldbg_trace_session_status(KernelDbgAgentHost host, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.VmTraceStatusAsync(cancellationToken));
 
-    [McpServerTool, Description("Return retained trace events. unconsumed_only=true returns events once; false returns all retained events.")]
-    public static async Task<string> kerneldbg_trace_session_events(KernelDbgAgentHost host, bool unconsumed_only = true, int limit = 1000, CancellationToken cancellationToken = default)
-        => McpJson.Serialize(await host.VmTraceEventsAsync(unconsumed_only, Math.Clamp(limit, 1, 10000), cancellationToken));
+    [McpServerTool, Description("Read a repeatable retained event page using cursor (default 0). Returns next_cursor, has_more, total and page range. consume explicitly marks observation without deleting exportable data. Snapshot bytes are omitted unless include_snapshots=true. unconsumed_only is a deprecated no-op compatibility parameter.")]
+    public static async Task<string> kerneldbg_trace_session_events(KernelDbgAgentHost host, bool unconsumed_only = false, int limit = 100,
+        int cursor = 0, bool consume = false, bool include_snapshots = false, string[]? fields = null, CancellationToken cancellationToken = default)
+        => McpJson.Serialize(await host.VmTraceEventsAsync(cursor, consume, Math.Clamp(limit, 1, 10000), include_snapshots, fields, cancellationToken));
 
     [McpServerTool, Description("Stop automatic collection. Existing events and snapshots remain available for export.")]
     public static async Task<string> kerneldbg_trace_session_stop(KernelDbgAgentHost host, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.StopVmTraceAsync(cancellationToken));
 
-    [McpServerTool, Description("Export the current continuous trace as Unicorn-oriented JSON containing register snapshots and captured memory in base64.")]
+    [McpServerTool, Description("Atomically export every retained event of a stopped trace from cursor 0 as kerneldbg.trace Schema v2. Includes run identity, module maps, capture profile, PSTATE/NZCV, registers and integrity. Prior event reads never affect export.")]
     public static async Task<string> kerneldbg_trace_session_export(KernelDbgAgentHost host, [Description("Absolute Windows output path.")] string output_path, bool include_snapshots = true, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.ExportVmTraceAsync(output_path, include_snapshots, cancellationToken));
 
-    [McpServerTool, Description("Run the same launch+breakpoint+trace pipeline N times, re-reading the module base each run to handle ASLR, and summarize per-run module base, event count, sequence gap, dropped events and distinct X5 handlers. Optionally writes run-*/snapshot.json and events.jsonl under output_directory.")]
+    [McpServerTool, Description("Run a transaction per launch: retain startup stop, open process, resolve maps, install breakpoints, create trace, continue, export, and always clean up owned resources. Writes unique batch/run artifacts and returns integrity and configurable register statistics. Requires startup_stop=true.")]
     public static async Task<string> kerneldbg_batch_trace_run(KernelDbgAgentHost host, KernelDbgBatchRunOptions options, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.RunBatchTraceAsync(options, cancellationToken));
 

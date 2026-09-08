@@ -4,6 +4,9 @@ namespace KernelDBG.Avalonia.Client.Models;
 
 public enum DeviceState { Device, Offline, Unauthorized, Unknown }
 public enum BreakpointType : uint { Execute = 1, Write = 2, ReadWrite = 3 }
+public enum BreakpointThreadScope : uint { Exact = 0, AllCurrent = 1, AllCurrentAndFuture = 2 }
+public sealed record BreakpointThreadCoverage(uint BreakpointId, BreakpointThreadScope ThreadScope,
+    IReadOnlyDictionary<int, ulong> Threads, IReadOnlyDictionary<int, int> Failures);
 public enum BreakpointResumeAction : uint { Continue = 1, SingleStep = 2 }
 public enum EarlyAttachWatchType : uint { NativeExec = 1, ProcessName = 2, Library = 3 }
 [Flags]
@@ -189,30 +192,63 @@ public sealed record BreakpointHit(
 public sealed record MemoryReadResult(ulong Address, uint BytesRead, byte[] Data);
 public sealed record AddressInfo(ulong Address, bool Mapped, ulong VmaStart, ulong VmaEnd, ulong VmFlags);
 
-public enum TraceCaptureKind : uint { Absolute = 0, GpRegister = 1, Sp = 2, Pc = 3 }
+public enum TraceCaptureKind : uint { Absolute = 0, GpRegister = 1, Sp = 2, Pc = 3, TpidrEl0 = 4 }
 
-public sealed record TraceMemoryCapture(TraceCaptureKind Kind, ulong Address, uint RegIndex, long Offset, uint Before, uint After, uint Length);
+public sealed record TraceMemoryCapture(TraceCaptureKind Kind, ulong Address, uint RegIndex, long Offset, uint Before, uint After, uint Length,
+    IReadOnlyList<long>? PointerOffsets = null);
+
+public sealed record TraceBreakpointCapture(uint BreakpointId, bool Registers, uint RegisterMask,
+    IReadOnlyList<TraceMemoryCapture> Memory);
 
 public sealed record TraceSessionConfig(
     uint MaxEvents, uint MaxDurationMs, bool AutoContinue, bool StopOnProcessExit,
     IReadOnlyList<int> Tids, IReadOnlyList<uint> BreakpointIds,
-    IReadOnlyList<TraceMemoryCapture> Memory, string OutputPath);
+    IReadOnlyList<TraceMemoryCapture> Memory, string OutputPath,
+    bool Registers = true, bool MapsOnStart = true, IReadOnlyList<uint>? RegisterIndices = null,
+    string RetentionPolicy = "memory", ulong MemoryQuotaBytes = 256UL * 1024 * 1024,
+    uint RecentEventLimit = 256, IReadOnlyList<TraceBreakpointCapture>? BreakpointCaptures = null,
+    bool CaptureSimd = false, string Consistency = "thread_only", uint ConsistencyTimeoutMs = 200);
+
+public sealed record SimdSnapshot(byte[] Registers, uint Fpsr, uint Fpcr, int Status = 0);
 
 public sealed record TraceSnapshot(
     ulong Address, ulong VmaStart, ulong VmaEnd, uint Requested, uint BytesRead,
-    int Status, string Permissions, string Path, byte[] Data);
+    int Status, string Permissions, string Path, byte[] Data, ulong MapsRevision = 0,
+    string Consistency = "thread_only", string ConsistencyReason = "");
 
 public sealed record TraceEvent(
     ulong Sequence, ulong TimestampNs, int Pid, int Tid, ulong ProcessStartTime,
     uint BreakpointId, ulong Address, ulong Pc, ulong Sp, uint StopReason,
     bool SequenceGap, IReadOnlyList<ulong> Registers, ulong Pstate, ulong TpidrEl0,
-    IReadOnlyList<TraceSnapshot> Snapshots);
+    IReadOnlyList<TraceSnapshot> Snapshots, ulong MapsRevision = 0, uint RegisterMask = 0x7fffffff,
+    ulong ThreadStartTimeTicks = 0, SimdSnapshot? Simd = null,
+    string Consistency = "thread_only", string ConsistencyReason = "");
 
 public sealed record TraceSessionStatus(
     bool Active, bool Complete, int EventCount, bool SequenceGap,
-    ulong FirstSequence, ulong LastSequence, string Reason, ulong DroppedEvents);
+    ulong FirstSequence, ulong LastSequence, string Reason, ulong DroppedEvents,
+    ulong DroppedEventsStart = 0, ulong DroppedEventsEnd = 0, ulong BridgeDroppedEvents = 0,
+    bool WriterFailed = false, ulong ReaderLatencyNs = 0, ulong CaptureLatencyNs = 0,
+    ulong ResumeLatencyNs = 0, uint QueueHighWatermark = 0, ulong MemoryBytes = 0,
+    ulong DiskBytes = 0, string RetentionPolicy = "memory", bool StatsAvailable = true)
+{
+    public ulong DroppedEventsDelta => DroppedEventsEnd >= DroppedEventsStart
+        ? Math.Max(DroppedEvents, DroppedEventsEnd - DroppedEventsStart) : DroppedEvents;
+    public bool IntegrityComplete => Complete && !SequenceGap && DroppedEventsDelta == 0 &&
+        BridgeDroppedEvents == 0 && !WriterFailed && StatsAvailable &&
+        Reason is "max_events" or "max_duration" or "stopped_by_client" or "process_exit";
+}
 
-public sealed record TraceEventPage(int Total, int NextCursor, IReadOnlyList<TraceEvent> Events);
+public sealed record TraceEventPage(int Total, int NextCursor, IReadOnlyList<TraceEvent> Events, int StartCursor = 0)
+{
+    public bool HasMore => NextCursor < Total;
+}
+
+public sealed record TraceMapsRevision(ulong Revision, IReadOnlyList<MemoryRegion> Regions);
+public sealed record TraceMapsPage(int Total, int NextCursor, IReadOnlyList<TraceMapsRevision> Revisions, int StartCursor = 0)
+{
+    public bool HasMore => NextCursor < Total;
+}
 
 public enum LifecycleReason : uint
 {

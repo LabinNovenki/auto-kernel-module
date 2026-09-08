@@ -244,6 +244,36 @@ internal sealed class DebugSession : IAsyncDisposable
         var reader = new WireReader(payload); var result = ReadBreakpoint(reader); reader.Done(); return result;
     }
 
+    public async Task<BreakpointRecord> SetBreakpointAsync(ulong address, BreakpointType type, uint length,
+        BreakpointThreadScope threadScope, CancellationToken cancellationToken = default)
+    {
+        RequireSelectedProcess();
+        if (threadScope > BreakpointThreadScope.AllCurrentAndFuture || length is not (1 or 2 or 4 or 8))
+            throw new ArgumentOutOfRangeException(nameof(threadScope));
+        if (threadScope == BreakpointThreadScope.AllCurrentAndFuture && RequireBridge().ProtocolVersion < 10)
+            throw new NotSupportedException("Future thread breakpoints require wire 10");
+        var payload = await RequireBridge().RequestAsync(WireCommand.SetBreakpoint,
+            new WireWriter().U64(address).U32((uint)type).U32(length).U32((uint)threadScope).Build(), TimeSpan.FromSeconds(20), cancellationToken).ConfigureAwait(false);
+        var reader = new WireReader(payload); var result = ReadBreakpoint(reader); reader.Done(); return result;
+    }
+
+    public async Task<IReadOnlyList<BreakpointThreadCoverage>> BreakpointCoverageAsync(CancellationToken cancellationToken = default)
+    {
+        var payload = await RequireBridge().RequestAsync(WireCommand.BreakpointCoverage, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var reader = new WireReader(payload); var count = BoundedCount(reader.U32(), 64, "breakpoint coverage");
+        var result = new List<BreakpointThreadCoverage>(count);
+        for (var i = 0; i < count; i++)
+        {
+            var id = reader.U32(); var scope = (BreakpointThreadScope)reader.U32();
+            var tids = BoundedCount(reader.U32(), 4096, "thread coverage"); var threads = new Dictionary<int, ulong>();
+            for (var j = 0; j < tids; j++) threads.Add(reader.I32(), reader.U64());
+            var errors = BoundedCount(reader.U32(), 4096, "thread failure"); var failures = new Dictionary<int, int>();
+            for (var j = 0; j < errors; j++) failures.Add(reader.I32(), reader.I32());
+            result.Add(new BreakpointThreadCoverage(id, scope, threads, failures));
+        }
+        reader.Done(); return result;
+    }
+
     public async Task<BreakpointRecord> SetThreadBreakpointAsync(
         int tid,
         ulong expectedStartTimeTicks,
@@ -283,7 +313,8 @@ internal sealed class DebugSession : IAsyncDisposable
         RequireSelectedProcess();
         if (config.MaxEvents is < 1 or > 100_000) throw new ArgumentOutOfRangeException(nameof(config), "max_events must be 1..100000");
         if (config.MaxDurationMs is < 1 or > 3_600_000) throw new ArgumentOutOfRangeException(nameof(config), "max_duration_ms must be 1..3600000");
-        if (config.Memory.Count > 32) throw new ArgumentOutOfRangeException(nameof(config), "at most 32 memory captures are allowed");
+        ValidateTraceCaptureBudget(config.Memory);
+        foreach (var binding in config.BreakpointCaptures ?? []) ValidateTraceCaptureBudget(binding.Memory);
         var writer = new WireWriter()
             .U32(config.MaxEvents).U32(config.MaxDurationMs)
             .U32(config.AutoContinue ? 1u : 0u).U32(config.StopOnProcessExit ? 1u : 0u)
@@ -292,42 +323,155 @@ internal sealed class DebugSession : IAsyncDisposable
         writer.U32((uint)config.BreakpointIds.Count);
         foreach (var id in config.BreakpointIds) writer.U32(id);
         writer.U32((uint)config.Memory.Count);
-        foreach (var capture in config.Memory)
-            writer.U32((uint)capture.Kind).U64(capture.Address).U32(capture.RegIndex)
-                  .U64(unchecked((ulong)capture.Offset)).U32(capture.Before).U32(capture.After).U32(capture.Length);
+        var modern = RequireBridge().ProtocolVersion >= 10;
+        foreach (var capture in config.Memory) WriteCapture(writer, capture, modern);
         writer.String(config.OutputPath ?? "");
+        if (modern)
+        {
+            if (config.RetentionPolicy is not ("memory" or "stream" or "hybrid"))
+                throw new ArgumentException("retention_policy must be memory, stream, or hybrid");
+            if (config.RegisterIndices?.Any(index => index > 30) == true)
+                throw new ArgumentException("register index must be 0..30");
+            var mask = config.Registers ? config.RegisterIndices is null ? 0x7fffffffu :
+                config.RegisterIndices.Aggregate(0u, (value, index) => value | (1u << (int)index)) : 0;
+            writer.U32(mask).U32(config.MapsOnStart ? 1u : 0u).String(config.RetentionPolicy)
+                .U64(config.MemoryQuotaBytes).U32(config.RecentEventLimit);
+            writer.U32((uint)(config.BreakpointCaptures?.Count ?? 0));
+            foreach (var binding in config.BreakpointCaptures ?? [])
+            {
+                writer.U32(binding.BreakpointId).U32(binding.Registers ? binding.RegisterMask : 0).U32((uint)binding.Memory.Count);
+                foreach (var capture in binding.Memory) WriteCapture(writer, capture, true);
+            }
+            if (config.Consistency is not ("thread_only" or "thread_group_best_effort") || config.ConsistencyTimeoutMs is < 10 or > 2000)
+                throw new ArgumentException("Invalid snapshot consistency mode or timeout (10..2000 ms)");
+            writer.U32(config.CaptureSimd ? 1u : 0u).String(config.Consistency).U32(config.ConsistencyTimeoutMs);
+        }
+        else if (config.Consistency != "thread_only" || config.CaptureSimd || !config.Registers || config.RegisterIndices is not null || config.RetentionPolicy != "memory" || config.BreakpointCaptures?.Count > 0)
+            throw new NotSupportedException("Capture profiles and retention policies require wire 10");
         await RequireBridge().RequestAsync(WireCommand.StartTraceSession, writer.Build(), TimeSpan.FromSeconds(20), cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static void ValidateTraceCaptureBudget(IReadOnlyList<TraceMemoryCapture> memory)
+    {
+        if (memory.Count > 32) throw new ArgumentException("at most 32 memory captures are allowed");
+        var total = memory.Aggregate(0UL, (sum, capture) => sum +
+            (capture.Length != 0 ? capture.Length : (ulong)capture.Before + capture.After) + (ulong)(capture.PointerOffsets?.Count ?? 0) * 8);
+        if (total > 4UL * 1024 * 1024) throw new ArgumentException("capture profile exceeds the 4 MiB read budget");
+    }
+
+    public async Task<TraceMapsPage> TraceSessionMapsAsync(int cursor, int limit, CancellationToken cancellationToken = default)
+    {
+        if (cursor < 0) throw new ArgumentOutOfRangeException(nameof(cursor));
+        if (limit is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(limit));
+        if (RequireBridge().ProtocolVersion < 10) throw new NotSupportedException("Trace maps history requires wire 10");
+        var payload = await RequireBridge().RequestAsync(WireCommand.TraceSessionMaps,
+            new WireWriter().U32((uint)cursor).U32((uint)limit).Build(), TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+        return ParseTraceMapsPage(payload);
+    }
+
+    internal static TraceMapsPage ParseTraceMapsPage(byte[] payload)
+    {
+        var reader = new WireReader(payload);
+        var total = BoundedCount(reader.U32(), 1024, "trace maps total");
+        var returned = BoundedCount(reader.U32(), 64, "trace maps page");
+        var next = BoundedCount(reader.U32(), 1024, "trace maps next cursor");
+        var start = BoundedCount(reader.U32(), 1024, "trace maps start cursor");
+        if (next > total || next < start || returned != next - start) throw new WireProtocolException("Invalid trace maps pagination bounds");
+        var revisions = new List<TraceMapsRevision>(returned);
+        ulong previous = 0;
+        for (var i = 0; i < returned; i++)
+        {
+            var revision = reader.U64();
+            if (revision == 0 || revision <= previous) throw new WireProtocolException("Invalid maps revision sequence");
+            previous = revision;
+            var count = BoundedCount(reader.U32(), 1_000_000, "trace memory region");
+            var regions = new List<MemoryRegion>(count);
+            for (var j = 0; j < count; j++)
+            {
+                var region = new MemoryRegion(reader.U64(), reader.U64(), reader.U64(), reader.U64(), reader.String(), reader.String(), reader.String());
+                if (region.End <= region.Start) throw new WireProtocolException("Invalid retained VMA range");
+                regions.Add(region);
+            }
+            revisions.Add(new TraceMapsRevision(revision, regions));
+        }
+        reader.Done(); return new TraceMapsPage(total, next, revisions, start);
+    }
+
+    private static void WriteCapture(WireWriter writer, TraceMemoryCapture capture, bool modern)
+    {
+        if (capture.Kind > TraceCaptureKind.TpidrEl0 || capture.RegIndex > 30 ||
+            (ulong)capture.Before + capture.After > MaximumMemoryReadLength || capture.Length > MaximumMemoryReadLength ||
+            capture.PointerOffsets?.Count > 4)
+            throw new ArgumentException("Invalid capture address, length, or pointer chain (maximum depth 4)");
+        if (!modern && (capture.Kind == TraceCaptureKind.TpidrEl0 || capture.PointerOffsets?.Count > 0))
+            throw new NotSupportedException("TLS and pointer-chain capture require wire 10");
+        writer.U32((uint)capture.Kind).U64(capture.Address).U32(capture.RegIndex)
+            .U64(unchecked((ulong)capture.Offset)).U32(capture.Before).U32(capture.After).U32(capture.Length);
+        if (modern)
+        {
+            writer.U32((uint)(capture.PointerOffsets?.Count ?? 0));
+            foreach (var offset in capture.PointerOffsets ?? []) writer.U64(unchecked((ulong)offset));
+        }
     }
 
     public async Task<TraceSessionStatus> TraceSessionStatusAsync(CancellationToken cancellationToken = default)
     {
         var payload = await RequireBridge().RequestAsync(WireCommand.TraceSessionStatus, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return ParseTraceStatus(payload);
+    }
+
+    internal static TraceSessionStatus ParseTraceStatus(byte[] payload)
+    {
         var reader = new WireReader(payload);
-        var result = new TraceSessionStatus(reader.U32() != 0, reader.U32() != 0, checked((int)reader.U32()),
+        var result = new TraceSessionStatus(reader.U32() != 0, reader.U32() != 0, BoundedCount(reader.U32(), 100_000, "trace event"),
             reader.U32() != 0, reader.U64(), reader.U64(), reader.String(), reader.U64());
+        if (reader.Remaining != 0)
+            result = result with { DroppedEventsStart = reader.U64(), DroppedEventsEnd = reader.U64(),
+                BridgeDroppedEvents = reader.U64(), WriterFailed = reader.U32() != 0, ReaderLatencyNs = reader.U64(),
+                CaptureLatencyNs = reader.U64(), ResumeLatencyNs = reader.U64(), QueueHighWatermark = reader.U32(),
+                MemoryBytes = reader.U64(), DiskBytes = reader.U64(), RetentionPolicy = reader.String(), StatsAvailable = reader.U32() != 0 };
+        else result = result with { StatsAvailable = false }; // v9 exposes a global counter, not a session baseline.
         reader.Done(); return result;
     }
 
-    public async Task<TraceEventPage> TraceSessionEventsAsync(bool unconsumed, int limit, CancellationToken cancellationToken = default)
+    public Task<TraceEventPage> TraceSessionEventsAsync(bool unconsumed, int limit, CancellationToken cancellationToken = default)
+        => TraceSessionEventsAsync(0, false, limit, cancellationToken);
+
+    public async Task<TraceEventPage> TraceSessionEventsAsync(int cursor, bool consume, int limit, CancellationToken cancellationToken = default)
     {
+        if (cursor < 0) throw new ArgumentOutOfRangeException(nameof(cursor));
         if (limit is < 1 or > 10_000) throw new ArgumentOutOfRangeException(nameof(limit));
-        var payload = await RequireBridge().RequestAsync(WireCommand.TraceSessionEvents,
-            new WireWriter().U32(unconsumed ? 1u : 0u).U32((uint)limit).Build(),
+        var modern = RequireBridge().ProtocolVersion >= 10;
+        if (!modern && consume) throw new NotSupportedException("Explicit consumption requires wire 10");
+        var requestLimit = modern ? limit : checked(cursor + limit);
+        if (requestLimit > 10_000) throw new NotSupportedException("Upgrade the bridge to wire 10 to paginate beyond 10000 events");
+        var writer = new WireWriter().U32(0).U32((uint)requestLimit);
+        if (modern) writer.U32((uint)cursor).U32(consume ? 1u : 0u);
+        var payload = await RequireBridge().RequestAsync(WireCommand.TraceSessionEvents, writer.Build(),
             TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+        var page = ParseTracePage(payload, modern);
+        return modern ? page : new TraceEventPage(page.Total, page.NextCursor, page.Events.Skip(cursor).Take(limit).ToArray(), cursor);
+    }
+
+    internal static TraceEventPage ParseTracePage(byte[] payload, bool modern)
+    {
         var reader = new WireReader(payload);
-        var total = checked((int)reader.U32());
-        var returned = checked((int)reader.U32());
-        var nextCursor = checked((int)reader.U32());
+        var total = BoundedCount(reader.U32(), 100_000, "trace total");
+        var returned = BoundedCount(reader.U32(), 10_000, "trace page");
+        var nextCursor = BoundedCount(reader.U32(), 100_000, "trace cursor");
+        var startCursor = modern ? BoundedCount(reader.U32(), 100_000, "trace start cursor") : 0;
+        if (nextCursor > total || nextCursor < startCursor || returned != nextCursor - startCursor)
+            throw new WireProtocolException("Invalid trace pagination bounds");
         var events = new List<TraceEvent>(returned);
-        for (var i = 0; i < returned; i++) events.Add(ReadTraceEvent(reader));
+        for (var i = 0; i < returned; i++) events.Add(ReadTraceEvent(reader, modern));
         reader.Done();
-        return new TraceEventPage(total, nextCursor, events);
+        return new TraceEventPage(total, nextCursor, events, startCursor);
     }
 
     public async Task StopTraceSessionAsync(CancellationToken cancellationToken = default)
         => await RequireBridge().RequestAsync(WireCommand.TraceSessionStop, cancellationToken: cancellationToken).ConfigureAwait(false);
 
-    private static TraceEvent ReadTraceEvent(WireReader reader)
+    private static TraceEvent ReadTraceEvent(WireReader reader, bool modern)
     {
         var sequence = reader.U64();
         var timestamp = reader.U64();
@@ -340,9 +484,15 @@ internal sealed class DebugSession : IAsyncDisposable
         var sp = reader.U64();
         var stopReason = reader.U32();
         var gap = reader.U32() != 0;
-        var regCount = BoundedCount(reader.U32(), 64, "trace register");
-        var registers = new ulong[regCount];
-        for (var i = 0; i < regCount; i++) registers[i] = reader.U64();
+        var regMask = modern ? reader.U32() : 0x7fffffffu;
+        var mapsRevision = modern ? reader.U64() : 0;
+        var threadStartTime = modern ? reader.U64() : 0;
+        var regCount = BoundedCount(reader.U32(), 31, "trace register");
+        var registers = new ulong[31];
+        var expectedCount = modern ? System.Numerics.BitOperations.PopCount(regMask & 0x7fffffffu) : regCount;
+        if (regCount != expectedCount || (regMask & 0x80000000u) != 0) throw new WireProtocolException("Invalid register mask/count");
+        for (var i = 0; i < 31; i++)
+            if (modern ? (regMask & (1u << i)) != 0 : i < regCount) registers[i] = reader.U64();
         var pstate = reader.U64();
         var tpidrEl0 = reader.U64();
         var snapshotCount = BoundedCount(reader.U32(), 64, "trace snapshot");
@@ -357,10 +507,26 @@ internal sealed class DebugSession : IAsyncDisposable
             var status = reader.I32();
             var permissions = reader.String();
             var path = reader.String();
+            var snapshotRevision = modern ? reader.U64() : mapsRevision;
             var dataLength = BoundedCount(reader.U32(), 1024 * 1024, "trace snapshot data");
-            snapshots.Add(new TraceSnapshot(snapshotAddress, vmaStart, vmaEnd, requested, bytesRead, status, permissions, path, reader.Bytes(dataLength)));
+            if (bytesRead != dataLength || bytesRead > requested || requested > MaximumMemoryReadLength)
+                throw new WireProtocolException("Invalid snapshot byte counts");
+            snapshots.Add(new TraceSnapshot(snapshotAddress, vmaStart, vmaEnd, requested, bytesRead, status, permissions, path, reader.Bytes(dataLength), snapshotRevision));
         }
-        return new TraceEvent(sequence, timestamp, pid, tid, processStart, breakpointId, address, pc, sp, stopReason, gap, registers, pstate, tpidrEl0, snapshots);
+        SimdSnapshot? simd = null;
+        if (modern && reader.U32() != 0)
+        {
+            var status = reader.I32();
+            var bytes = BoundedCount(reader.U32(), 512, "SIMD register byte");
+            if ((status == 0 && bytes != 512) || (status != 0 && bytes != 0))
+                throw new WireProtocolException("Invalid SIMD snapshot size/status");
+            simd = new SimdSnapshot(reader.Bytes(bytes), reader.U32(), reader.U32(), status);
+        }
+        var consistency = modern ? reader.String() : "thread_only";
+        var consistencyReason = modern ? reader.String() : "";
+        if (consistency is not ("thread_only" or "thread_group_best_effort" or "unknown")) throw new WireProtocolException("Invalid snapshot consistency value");
+        snapshots = snapshots.Select(snapshot => snapshot with { Consistency = consistency, ConsistencyReason = consistencyReason }).ToList();
+        return new TraceEvent(sequence, timestamp, pid, tid, processStart, breakpointId, address, pc, sp, stopReason, gap, registers, pstate, tpidrEl0, snapshots, mapsRevision, regMask, threadStartTime, simd, consistency, consistencyReason);
     }
 
     public async Task ResumeBreakpointAsync(
@@ -525,7 +691,13 @@ internal sealed class DebugSession : IAsyncDisposable
     {
         var reader = new WireReader(payload);
         var result = new BridgeInfo(reader.U32(), reader.U32(), reader.U32(), reader.U32(), reader.U32(), reader.U32(), reader.String(), reader.String());
-        reader.Done(); return result;
+        reader.Done();
+        if (result.ProtocolVersion is not (WireProtocol.Version or WireProtocol.PreviousVersion))
+            throw new WireProtocolException($"Unsupported bridge protocol {result.ProtocolVersion}");
+        if (result.KernelAbi is not (9 or 10)) throw new WireProtocolException($"Unsupported kernel ABI {result.KernelAbi}; expected 9 or 10");
+        if (result.MaxRead == 0 || result.MaxRead > MaximumMemoryReadLength || result.MaxBreakpoints == 0 || result.EventCapacity == 0)
+            throw new WireProtocolException("Bridge returned invalid capabilities");
+        return result;
     }
 
     private static ProcessSummary ReadProcessSummary(WireReader reader) => new(

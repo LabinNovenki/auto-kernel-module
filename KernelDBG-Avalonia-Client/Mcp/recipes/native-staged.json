@@ -1,0 +1,67 @@
+{
+  "format_version": 1,
+  "name": "native-staged-capture",
+  "output_directory": "D:\\KernelDBG-runs",
+  "target": {
+    "mode": "launch",
+    "launch": {
+      "executable": "/data/local/tmp/native-target",
+      "arguments": ["--input", "/data/local/tmp/input.bin"],
+      "startup_stop": true,
+      "open_process": true
+    }
+  },
+  "permissions": {
+    "allow_execution": true,
+    "allow_memory_write": false,
+    "allow_register_write": false
+  },
+  "max_events": 5000,
+  "max_duration_ms": 300000,
+  "target_exit_policy": "complete",
+  "cleanup_policy": "resume_and_retain",
+  "stages": [
+    {
+      "name": "entry",
+      "trigger": "entry",
+      "trigger_hits": 1,
+      "breakpoints": [
+        {
+          "name": "entry",
+          "location": {"address": "0x1000", "address_mode": "module_relative", "module": "native-target"},
+          "capture_profile": "entry-full"
+        }
+      ]
+    },
+    {
+      "name": "dispatch",
+      "trigger": "dispatcher",
+      "trigger_hits": 100,
+      "clear_previous": true,
+      "breakpoints": [
+        {
+          "name": "dispatcher",
+          "location": {"address": "0x2000", "address_mode": "module_relative", "module": "native-target"},
+          "capture_profile": "dispatch-lite",
+          "role": "dispatcher",
+          "registers": ["x0", "x1", "x2", "x29", "x30"],
+          "memory": [{"base": "x2", "length": 64}]
+        }
+      ]
+    },
+    {
+      "name": "external-calls",
+      "trigger": "callgate",
+      "trigger_hits": 10,
+      "clear_previous": true,
+      "breakpoints": [
+        {
+          "name": "callgate",
+          "location": {"address": "0x3000", "address_mode": "module_relative", "module": "native-target"},
+          "capture_profile": "external-call",
+          "role": "external-call"
+        }
+      ]
+    }
+  ]
+}

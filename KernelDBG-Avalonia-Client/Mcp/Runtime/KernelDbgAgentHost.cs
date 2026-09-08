@@ -117,6 +117,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     public async Task<object> DisconnectAsync(CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+        await CancelDebugJobForShutdownAsync().ConfigureAwait(false);
         await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -168,16 +169,17 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
                     ?? throw new InvalidOperationException($"PID {pid} does not exist");
                 expected = process.StartTimeTicks;
             }
-            _process = await Session.OpenProcessAsync(pid, expected.Value, cancellationToken).ConfigureAwait(false);
-            _targetLossReason = null;
-            _targetLossTime = null;
+            var opened = await Session.OpenProcessAsync(pid, expected.Value, cancellationToken).ConfigureAwait(false);
             lock (_eventLock)
             {
+                _process = opened;
+                _targetLossReason = null;
+                _targetLossTime = null;
                 _events.RemoveAll(hit => !hit.IsStopped || hit.Pid != pid);
                 _activeBreakpointIds.Clear();
             }
             _searches.Clear();
-            return _process;
+            return opened;
         }
         finally { _stateGate.Release(); }
     }
@@ -186,8 +188,9 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     {
         EnsureProcessOpen();
         var process = await Session.GetProcessMetadataAsync(cancellationToken).ConfigureAwait(false);
-        if (_process is { } current && current.Pid == process.Pid && current.StartTimeTicks == process.StartTimeTicks)
-            _process = process;
+        lock (_eventLock)
+            if (_process is { } current && current.Pid == process.Pid && current.StartTimeTicks == process.StartTimeTicks)
+                _process = process;
         return new
         {
             process.Pid, process.Tgid, process.ParentPid, process.Uid,
@@ -226,6 +229,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     private void EnsureConnected()
     {
         ThrowIfDisposed();
+        EnsureDebugJobAccess();
         if (_connectionError is not null) throw new InvalidOperationException($"KernelDBG connection was lost: {_connectionError.Message}");
         if (_session is null || _connection is null) throw new InvalidOperationException("No Android device is connected; call kerneldbg_device_connect first");
     }
@@ -238,11 +242,13 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
 
     private void EnsureNoActiveTrace()
     {
+        EnsureDebugJobAccess();
         if (_traceJob is { IsTerminal: false }) throw new InvalidOperationException("This operation is unavailable while a Trace job owns execution control");
     }
 
     private IDisposable EnterExclusiveOperation(string operation)
     {
+        EnsureDebugJobAccess();
         if (Interlocked.CompareExchange(ref _exclusiveOperation, 1, 0) != 0)
             throw new InvalidOperationException($"Cannot start {operation}: another target-mutating operation is active");
         if (_traceJob is { IsTerminal: false })
@@ -319,7 +325,9 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
 
     private void OnConnectionLost(string message)
     {
+        _activeDebugJob?.RecordDisconnectedStops(GetStops([]));
         _connectionError = new IOException(message);
+        _activeDebugJob?.Cancellation.Cancel();
         _connection = null;
         _process = null;
         _traceJob?.Cancel();
@@ -339,19 +347,25 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
 
     private void OnTargetProcessLost(ProcessMetadata process, string reason)
     {
-        var current = _process;
-        if (current is null || current.Pid != process.Pid || current.StartTimeTicks != process.StartTimeTicks) return;
-        if (!ReferenceEquals(Interlocked.CompareExchange(ref _process, null, current), current)) return;
-        _traceJob?.Cancel();
-        _searches.Clear();
+        // A selected process can disappear while the next job is still acquiring its target.
+        // Cancellation belongs to the job's bound PID/start-time, not whichever job is active now.
+        _activeDebugJob?.RecordTargetLoss(process.Pid, process.StartTimeTicks, $"PID {process.Pid} ({process.Name}): {reason}");
         lock (_eventLock)
         {
-            _events.Clear();
-            _stopped.Clear();
+            var current = _process;
+            if (current is null || current.Pid != process.Pid || current.StartTimeTicks != process.StartTimeTicks) return;
+            _process = null;
+            _traceJob?.Cancel();
+            _searches.Clear();
+            bool BelongsToLostTarget(BreakpointHit hit) => hit.Pid == process.Pid &&
+                (hit.ProcessStartTimeTicks == 0 || hit.ProcessStartTimeTicks == process.StartTimeTicks);
+            _events.RemoveAll(hit => BelongsToLostTarget(hit));
+            foreach (var key in _stopped.Where(item => BelongsToLostTarget(item.Value)).Select(item => item.Key).ToArray())
+                _stopped.Remove(key);
             _activeBreakpointIds.Clear();
+            _targetLossReason = $"PID {process.Pid} ({process.Name}): {reason}";
+            _targetLossTime = DateTimeOffset.Now;
         }
-        _targetLossReason = $"PID {process.Pid} ({process.Name}): {reason}";
-        _targetLossTime = DateTimeOffset.Now;
         _logger.LogInformation("KernelDBG target process lost: {Reason}", _targetLossReason);
         SignalEventChanged();
     }
@@ -387,12 +401,14 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
 
     private void ThrowIfDisposed()
     {
-        if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(KernelDbgAgentHost));
+        if (Volatile.Read(ref _disposed) != 0 && (_activeDebugJob is null || _debugJobOwner.Value != _activeDebugJob.Id))
+            throw new ObjectDisposedException(nameof(KernelDbgAgentHost));
     }
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await CancelDebugJobForShutdownAsync().ConfigureAwait(false);
         if (_traceJob is { IsTerminal: false })
         {
             _traceJob.Cancel();

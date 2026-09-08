@@ -64,7 +64,7 @@ private fun KernelDebuggerApp() {
     var page by remember { mutableStateOf(Page.Home) }
     var rootState by remember { mutableStateOf(RootAccessState.Checking) }
     var moduleState by remember { mutableStateOf<KernelModuleState>(KernelModuleState.Checking) }
-    var pcConnected by remember { mutableStateOf(false) }
+    var pcStatus by remember { mutableStateOf(PcDebuggerStatus()) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val requestRoot: () -> Unit = {
@@ -89,7 +89,10 @@ private fun KernelDebuggerApp() {
     }
     LaunchedEffect(rootState) {
         while (true) {
-            pcConnected = rootState == RootAccessState.Granted && PcDebuggerConnection.isConnected()
+            pcStatus = if (rootState == RootAccessState.Granted) PcDebuggerConnection.readStatus() else PcDebuggerStatus()
+            if (moduleState !is KernelModuleState.Installing && moduleState !is KernelModuleState.Failed) {
+                moduleState = KernelModuleManager.check()
+            }
             delay(2_000)
         }
     }
@@ -116,7 +119,7 @@ private fun KernelDebuggerApp() {
         Column(Modifier.fillMaxSize().padding(insets)) {
             Header(page)
             when (page) {
-                Page.Home -> HomePage(rootState, moduleState, pcConnected, requestRoot, installModule, { page = it })
+                Page.Home -> HomePage(rootState, moduleState, pcStatus, requestRoot, installModule, { page = it })
                 Page.Apps -> AppsPage()
                 Page.Processes -> ProcessesPage()
             }
@@ -145,7 +148,7 @@ private fun Header(page: Page) {
 private fun HomePage(
     rootState: RootAccessState,
     moduleState: KernelModuleState,
-    pcConnected: Boolean,
+    pcStatus: PcDebuggerStatus,
     onRoot: () -> Unit,
     onInstallModule: () -> Unit,
     navigate: (Page) -> Unit
@@ -193,9 +196,10 @@ private fun HomePage(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 StatusCard("内核模块", if (moduleState is KernelModuleState.Ready) "已就绪" else "未就绪", Modifier.weight(1f))
-                StatusCard("电脑调试器", if (pcConnected) "已连接" else "未连接", Modifier.weight(1f), pcConnected)
+                StatusCard("电脑调试器", if (pcStatus.connected) "已连接" else "未连接", Modifier.weight(1f), pcStatus.connected)
             }
         }
+        item { Notice("模块 ${pcStatus.moduleVersion} · ABI ${pcStatus.kernelAbi}", "${pcStatus.kernelRelease}\n${pcStatus.diagnostic}") }
         item { Title("快速操作", "选择要查看的应用或进程") }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -203,7 +207,7 @@ private fun HomePage(
                 Action("≡", "进程列表", "搜索运行进程", { navigate(Page.Processes) }, Modifier.weight(1f))
             }
         }
-        item { Notice("当前为 UI 原型", "Root、应用/进程读取和 IOCTL 通信尚未启用，页面数据均为演示数据。") }
+        item { Notice("应用与进程列表为演示数据", "Root、模块安装和连接诊断已启用。实际调试与 Trace 采集由电脑客户端和 root bridge 完成。") }
     }
 }
 

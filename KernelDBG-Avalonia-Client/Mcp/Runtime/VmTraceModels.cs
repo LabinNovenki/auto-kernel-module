@@ -22,7 +22,17 @@ public sealed record KernelDbgBreakpointSpec(
     uint Length = 4,
     string AddressMode = "runtime_absolute",
     string? Module = null,
-    bool AllThreads = true);
+    bool AllThreads = true,
+    string? StaticImageBase = null,
+    string? CaptureProfile = null,
+    string? Role = null,
+    string? ThreadScope = null,
+    int? Tid = null,
+    string? ThreadStartTimeTicks = null,
+    string? ModuleMatch = null,
+    string? ModuleDevice = null,
+    string? ModuleInode = null,
+    string? RegionAlias = null);
 
 public sealed record KernelDbgMemorySnapshotSpec(
     string? Address = null,
@@ -30,12 +40,18 @@ public sealed record KernelDbgMemorySnapshotSpec(
     long Offset = 0,
     int Before = 0,
     int After = 0,
-    int? Length = null);
+    int? Length = null,
+    long[]? PointerOffsets = null);
 
 public sealed record KernelDbgTraceCapture(
     bool Registers = true,
     bool MapsOnStart = true,
-    KernelDbgMemorySnapshotSpec[]? Memory = null);
+    KernelDbgMemorySnapshotSpec[]? Memory = null,
+    string[]? RegisterNames = null,
+    string? Profile = null,
+    bool CaptureSimd = false,
+    string Consistency = "thread_only",
+    uint ConsistencyTimeoutMs = 200);
 
 public sealed record KernelDbgTraceSessionOptions(
     int MaxEvents = 1000,
@@ -45,7 +61,10 @@ public sealed record KernelDbgTraceSessionOptions(
     uint[]? BreakpointIds = null,
     KernelDbgTraceCapture? Capture = null,
     string? SessionId = null,
-    string? DeviceOutputPath = null);
+    string? DeviceOutputPath = null,
+    string RetentionPolicy = "memory",
+    ulong MemoryQuotaBytes = 256 * 1024 * 1024,
+    int RecentEventLimit = 256);
 
 public sealed record KernelDbgBatchRunOptions(
     KernelDbgLaunchProfile LaunchProfile,
@@ -57,4 +76,9 @@ public sealed record KernelDbgBatchRunOptions(
     int MaxDurationPerRunMs = 30000,
     int StartupTimeoutSeconds = 30,
     string? Module = null,
-    string? OutputDirectory = null);
+    string? OutputDirectory = null,
+    string[]? StatisticsRegisters = null,
+    string TargetPolicy = "retain");
+
+public sealed record KernelDbgTraceCleanupResult(bool Complete, string[] RemainingStops,
+    uint[] RemainingBreakpoints, uint[] RemainingWatches, string[] Errors);

@@ -14,6 +14,8 @@ internal enum WireCommand : ushort
     SetThreadBreakpoint = 30, ResumeStoppedWithRegs = 31,
     StartTraceSession = 40, TraceSessionStatus = 41, TraceSessionEvents = 42,
     TraceSessionStop = 43, TraceSessionExport = 44,
+    BreakpointCoverage = 45,
+    TraceSessionMaps = 46,
     BreakpointHit = 0x8001,
     WatchExpired = 0x8002,
     TraceEvent = 0x8003,
@@ -24,7 +26,8 @@ internal enum WireCommand : ushort
 internal enum FrameFlags : uint { Response = 1, Event = 2 }
 
 internal sealed record WireFrame(
-    WireCommand Command, uint RequestId, int Status, FrameFlags Flags, ulong SessionId, byte[] Payload);
+    WireCommand Command, uint RequestId, int Status, FrameFlags Flags, ulong SessionId, byte[] Payload,
+    ushort Version = WireProtocol.Version);
 
 internal sealed class WireProtocolException(string message) : Exception(message);
 internal sealed class BridgeResponseException(int status, string message) : Exception(message)
@@ -35,7 +38,8 @@ internal sealed class BridgeResponseException(int status, string message) : Exce
 internal static class WireProtocol
 {
     public const uint Magic = 0x4742444b;
-    public const ushort Version = 9;
+    public const ushort Version = 10;
+    public const ushort PreviousVersion = 9;
     public const int HeaderSize = 32;
     public const int MaxPayload = 8 * 1024 * 1024;
     public const int TokenSize = 32;
@@ -45,7 +49,7 @@ internal static class WireProtocol
         if (frame.Payload.Length > MaxPayload) throw new WireProtocolException("Frame payload exceeds protocol limit");
         var data = new byte[HeaderSize + frame.Payload.Length];
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0, 4), Magic);
-        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4, 2), Version);
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4, 2), frame.Version);
         BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(6, 2), (ushort)frame.Command);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8, 4), frame.RequestId);
         BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(12, 4), frame.Status);
@@ -61,7 +65,7 @@ internal static class WireProtocol
         if (header.Length != HeaderSize) throw new WireProtocolException("Truncated bridge frame header");
         if (BinaryPrimitives.ReadUInt32LittleEndian(header[..4]) != Magic) throw new WireProtocolException("Invalid bridge frame magic");
         var version = BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(4, 2));
-        if (version != Version) throw new WireProtocolException($"Unsupported bridge protocol {version}");
+        if (version is not (Version or PreviousVersion)) throw new WireProtocolException($"Unsupported bridge protocol {version}");
         var declared = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(16, 4));
         if (declared > MaxPayload || declared != payload.Length) throw new WireProtocolException("Invalid bridge payload length");
         return new WireFrame(
@@ -69,7 +73,7 @@ internal static class WireProtocol
             BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(8, 4)),
             BinaryPrimitives.ReadInt32LittleEndian(header.Slice(12, 4)),
             (FrameFlags)BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(20, 4)),
-            BinaryPrimitives.ReadUInt64LittleEndian(header.Slice(24, 8)), payload);
+            BinaryPrimitives.ReadUInt64LittleEndian(header.Slice(24, 8)), payload, version);
     }
 }
 

@@ -54,6 +54,43 @@ breakpoint disabled; an ARM64 user-step hook then rearms it. This avoids returni
 to the same PC with a custom perf handler still armed, which otherwise causes an
 exception/event storm.
 
+### ABI 10 (2026-09-06)
+
+Legacy ABI 9 commands and the 336-byte event layout remain readable. New commands
+15/16/17 require ABI 10: capture options, stopped-thread SIMD retrieval, and a
+leased thread-group snapshot. The native bridge speaks Wire 10 and accepts Wire 9
+clients for legacy operations. JSON trace writers emit `kerneldbg.trace` v2.
+
+- `/dev/akdbg` permits one independent open at a time (`EBUSY` for another reader).
+  Owner close removes breakpoints/watches and releases stopped threads. The ring
+  is reset between owners while global drop counters remain monotonic.
+- The ring holds all 256 advertised events. Sequence allocation follows enqueue
+  order, and overflow and failed user copies count as dropped events.
+- SIMD is opt-in and read-only: V0–V31, FPSR and FPCR are copied at the sleepable
+  stop boundary. Feature bit 9 is advertised only when the required kernel symbol
+  is available. Existing register mutation confirmation does not authorize SIMD
+  writes; no SIMD write command is provided.
+- `thread_only` remains the default. Feature bit 11 enables best-effort group
+  snapshots with a 10–2000 ms kernel lease. Bridge verifies other threads reached
+  signal stop, captures, checks the lease and sends resume before continuing the
+  hardware stop. Timeout or owner close automatically sends SIGCONT. Pre-existing
+  signal/ptrace stops are rejected. This does not freeze external processes or DMA.
+- Read-only sysfs diagnostics expose module `version=10.0` and
+  `parameters/abi_version=10`; App reads these without competing for event ownership.
+
+Kernel code must not emit ordinary NEON/FP instructions. Kbuild adds
+`-mgeneral-regs-only`, and Clang translation units also disable NEON/FP codegen to
+protect custom build services that omit Kbuild flags. Always run
+`python scripts/check-kernel-codegen.py <module.ko>` from the repository root.
+This check caught vectorized copies that otherwise corrupted the very user SIMD
+state being captured.
+
+Run `./test.ps1` from the repository root for Debug/Release and native compilation.
+Device execution is opt-in with `AKDBG_DEVICE_TESTS=1`; add `AKDBG_KERNEL_TESTS=1`
+for ABI compatibility, owner, ring overflow, SIMD value and group-lease contracts
+against an already loaded module. The runner does not replace a module or take
+over an active debugger. Full trace and Job evidence is in the delivery report.
+
 Stopping is thread-scoped: other threads in the same process continue to run and
 may change memory. Clearing a breakpoint, closing its `/dev/akdbg` owner, or
 unloading the module normally wakes every parked thread owned by that breakpoint.
@@ -90,13 +127,13 @@ kernel-debugging interface. It intentionally does not return kernel virtual
 pointers; production builds should compile this field out or gate it behind a
 separate policy if address disclosure is unnecessary.
 
-## Proposed transport
+## Transport
 
-Run a small native Android daemon as root. It opens `/dev/akdbg`, validates the PC
-client handshake, translates a versioned protobuf/FlatBuffers protocol to IOCTLs,
-and forwards events. During development, expose only a local abstract Unix socket
-and use `adb forward tcp:<port> localabstract:akdbg`; do not expose a network port
-on the device.
+`KernelDBG-Avalonia-Client/native/bridge` contains the root daemon. It opens
+`/dev/akdbg`, validates the authenticated versioned binary handshake, translates
+requests to IOCTLs and drains events into a bounded capture queue. The Windows
+`DebugSession` manages ADB forwarding and bridge deployment. Android App handles
+module deployment and diagnostics; it does not carry high-frequency Trace data.
 
 ## Windows UI choices
 
@@ -116,10 +153,6 @@ Recommended architecture: Windows UI -> typed client library -> ADB transport ->
 Android bridge daemon -> `/dev/akdbg`. Keep UAPI structs private to the daemon so
 kernel ABI changes do not leak into the PC application protocol.
 
-## Next milestones
-
-1. Build against the exact target kernel and add compatibility shims.
-2. Add a native Android bridge CLI/daemon and ABI conformance tests.
-3. Add future-thread tracking for process-wide logical breakpoints.
-4. Add optional whole-thread-group suspension and FP/SIMD register snapshots.
-5. Implement true call step-over with a temporary return-address breakpoint.
+See the MCP README and `docs/migration-trace-v2.md` under the client directory for
+capture profiles, future-thread coverage, retention, asynchronous recipes and
+current limits. Build the module against the exact target device kernel.

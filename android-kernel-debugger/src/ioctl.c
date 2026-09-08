@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
+/* Custom build services may ignore Kbuild ccflags-y. Keep every function in
+ * this translation unit safe for task/perf context without borrowing NEON. */
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute push (__attribute__((target("no-neon,no-fp-armv8"))), apply_to = function)
+#endif
 #include <linux/capability.h>
 #include <linux/uaccess.h>
 #include "akdbg_internal.h"
@@ -7,7 +12,9 @@ static int akdbg_validate(const struct akdbg_header *hdr, u32 command)
 {
 	if (hdr->magic != AKDBG_PROTOCOL_MAGIC)
 		return -EPROTO;
-	if (hdr->abi_version != AKDBG_ABI_VERSION || hdr->command != command)
+	if ((hdr->abi_version != AKDBG_ABI_VERSION &&
+	     !(hdr->abi_version == AKDBG_ABI_COMPAT_VERSION && command <= AKDBG_CMD_GET_STATS)) ||
+	    hdr->command != command)
 		return -EPROTONOSUPPORT;
 	return 0;
 }
@@ -42,7 +49,11 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			AKDBG_FEATURE_EARLY_ATTACH |
 			AKDBG_FEATURE_EXTERNAL_DEBUGGER_HANDOFF |
 			AKDBG_FEATURE_MEMORY_WRITE |
-			AKDBG_FEATURE_INJECT;
+			AKDBG_FEATURE_INJECT |
+			AKDBG_FEATURE_EXCLUSIVE_OWNER |
+			AKDBG_FEATURE_GROUP_SNAPSHOT;
+		if (akdbg_simd_available())
+			req.feature_flags |= AKDBG_FEATURE_SIMD_SNAPSHOT;
 		ret = 0;
 		if (copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
 		return ret;
@@ -136,7 +147,32 @@ long akdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
 		return ret;
 	}
+	case AKDBG_IOC_SET_CAPTURE_OPTIONS: {
+		AKDBG_COPY_IN(struct akdbg_capture_options, req, uptr, AKDBG_CMD_SET_CAPTURE_OPTIONS);
+		if (req.reserved)
+			return -EINVAL;
+		return akdbg_set_capture_options(req.flags);
+	}
+	case AKDBG_IOC_GET_STOP_SIMD: {
+		AKDBG_COPY_IN(struct akdbg_stop_simd, req, uptr, AKDBG_CMD_GET_STOP_SIMD);
+		ret = akdbg_get_stop_simd(file, &req);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req))) ret = -EFAULT;
+		return ret;
+	}
+	case AKDBG_IOC_GROUP_SNAPSHOT: {
+		AKDBG_COPY_IN(struct akdbg_group_snapshot, req, uptr, AKDBG_CMD_GROUP_SNAPSHOT);
+		ret = akdbg_group_snapshot(file, &req);
+		if (!ret && copy_to_user(uptr, &req, sizeof(req))) {
+			akdbg_release_group_snapshot(file);
+			ret = -EFAULT;
+		}
+		return ret;
+	}
 	default:
 		return -ENOTTY;
 	}
 }
+
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute pop
+#endif

@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
+/* Custom build services may ignore Kbuild ccflags-y. Keep every function in
+ * this translation unit safe for task/perf context without borrowing NEON. */
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute push (__attribute__((target("no-neon,no-fp-armv8"))), apply_to = function)
+#endif
 /*
  * akdbg injection primitives
  *
@@ -312,3 +317,7 @@ out_task:
 	put_task_struct(task);
 	return ret;
 }
+
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute pop
+#endif

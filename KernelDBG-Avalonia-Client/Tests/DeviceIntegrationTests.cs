@@ -4,9 +4,10 @@ using System.Threading.Channels;
 
 namespace KernelDBG.Avalonia.Client.Tests;
 
+[Collection("Android device")]
 public sealed class DeviceIntegrationTests
 {
-    [Fact]
+    [DeviceFact("AKDBG_DEVICE_SMOKE")]
     public async Task Full_debug_session_round_trip_when_explicitly_enabled()
     {
         if (Environment.GetEnvironmentVariable("AKDBG_DEVICE_SMOKE") != "1") return;
@@ -62,7 +63,7 @@ public sealed class DeviceIntegrationTests
         Assert.DoesNotContain((await session.ListBreakpointsAsync()), value => value.Id == breakpoint.Id);
     }
 
-    [Fact]
+    [DeviceFact("AKDBG_BREAKPOINT_SMOKE")]
     public async Task Breakpoint_hit_remains_debuggable_and_can_step_and_continue_when_explicitly_enabled()
     {
         if (Environment.GetEnvironmentVariable("AKDBG_BREAKPOINT_SMOKE") != "1") return;
@@ -135,7 +136,7 @@ public sealed class DeviceIntegrationTests
         await session.ResumeBreakpointAsync(steppingBreakpoint.Id, removedStep.Tid, BreakpointResumeAction.Continue);
     }
 
-    [Fact]
+    [DeviceFact("AKDBG_TRACE_SMOKE")]
     public async Task Hybrid_trace_uses_runtime_context_and_commits_result_when_explicitly_enabled()
     {
         if (Environment.GetEnvironmentVariable("AKDBG_TRACE_SMOKE") != "1") return;
@@ -214,7 +215,7 @@ public sealed class DeviceIntegrationTests
         }
     }
 
-    [Fact]
+    [DeviceFact("AKDBG_EARLY_ATTACH_SMOKE")]
     public async Task Exec_watch_stops_before_user_code_and_remains_debuggable_when_handoff_is_disabled()
     {
         if (Environment.GetEnvironmentVariable("AKDBG_EARLY_ATTACH_SMOKE") != "1") return;
@@ -269,7 +270,7 @@ public sealed class DeviceIntegrationTests
         Assert.DoesNotContain(await session.ListWatchesAsync(), value => value.Id == rule.Id);
     }
 
-    [Fact]
+    [DeviceFact("AKDBG_EXTERNAL_HANDOFF_SMOKE")]
     public async Task Frida_attach_hands_an_early_stop_to_native_ptrace_when_explicitly_enabled()
     {
         if (Environment.GetEnvironmentVariable("AKDBG_EXTERNAL_HANDOFF_SMOKE") != "1") return;

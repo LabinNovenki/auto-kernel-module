@@ -1,5 +1,7 @@
 #include "include/akdbg_uapi.h"
 #include "include/bridge_protocol.h"
+#include "include/trace_sha256.h"
+#include "include/snapshot_guard.h"
 
 #include <dirent.h>
 #include <elf.h>
@@ -8,6 +10,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -17,6 +20,7 @@
 #include <sys/un.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -24,6 +28,9 @@
 #include <cerrno>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +158,8 @@ public:
         return value;
     }
 
+    std::size_t remaining() const { return data_.size() - offset_; }
+
     void done() const {
         if (offset_ != data_.size()) throw std::runtime_error("trailing request payload");
     }
@@ -225,7 +234,7 @@ bool receive_frame(int fd, IncomingFrame* frame) {
     frame->header.payload_size = le32toh(wire.payload_size);
     frame->header.flags = le32toh(wire.flags);
     frame->header.session_id = le64toh(wire.session_id);
-    if (frame->header.magic != akdbg::kWireMagic || frame->header.version != akdbg::kWireVersion ||
+    if (frame->header.magic != akdbg::kWireMagic || (frame->header.version != akdbg::kWireVersion && frame->header.version != 9) ||
         frame->header.payload_size > akdbg::kMaxPayload) {
         errno = EPROTO;
         return false;
@@ -715,6 +724,9 @@ struct MapRegion {
     std::uint64_t end = 0;
     std::string permissions;
     std::string path;
+    std::uint64_t offset = 0;
+    std::uint64_t inode = 0;
+    std::string device;
 };
 
 std::vector<MapRegion> read_maps(pid_t pid) {
@@ -736,13 +748,16 @@ std::vector<MapRegion> read_maps(pid_t pid) {
                 std::stoull(range.substr(separator + 1), nullptr, 16),
                 permissions,
                 trim(mapped_path),
+                std::stoull(offset, nullptr, 16),
+                std::stoull(inode),
+                device,
             });
         } catch (...) {}
     }
     return regions;
 }
 
-std::string hex_encode(const std::vector<std::uint8_t>& data) {
+[[maybe_unused]] std::string hex_encode(const std::vector<std::uint8_t>& data) {
     static const char digits[] = "0123456789abcdef";
     std::string result;
     result.reserve(data.size() * 2);
@@ -759,6 +774,9 @@ struct BreakpointRecord {
     std::uint32_t type = 0;
     std::uint32_t length = 0;
     bool all_threads = false;
+    bool future_threads = false;
+    std::map<pid_t, std::uint64_t> thread_identities;
+    std::map<pid_t, int> thread_failures;
     std::vector<std::pair<pid_t, std::uint32_t>> handles;
 };
 
@@ -786,6 +804,10 @@ struct TraceSnapshot {
     std::string path;
     std::uint32_t requested = 0;
     std::uint32_t bytes_read = 0;
+    std::uint64_t maps_revision = 0;
+    std::string blob_hash;
+    std::string blob_path;
+    std::uint64_t blob_offset = 0;
     std::int32_t status = 0;
     std::vector<std::uint8_t> data;
 };
@@ -796,20 +818,28 @@ struct TraceEventRecord {
     pid_t pid = 0;
     pid_t tid = 0;
     std::uint64_t process_start_time = 0;
+    std::uint64_t thread_start_time = 0;
     std::uint32_t breakpoint_id = 0;
     std::uint64_t address = 0;
     std::uint64_t pc = 0;
     std::uint64_t sp = 0;
     std::uint32_t stop_reason = 0;
     bool sequence_gap = false;
+    std::uint64_t maps_revision = 0;
+    std::uint32_t register_mask = 0x7fffffffU;
     std::uint64_t regs[AKDBG_GP_REG_COUNT]{};
     std::uint64_t pstate = 0;
     std::uint64_t tpidr_el0 = 0;
+    std::string consistency = "thread_only", consistency_reason;
+    bool simd_requested = false;
+    std::int32_t simd_status = 0;
+    std::vector<std::uint8_t> simd_registers;
+    std::uint32_t fpsr = 0, fpcr = 0;
     std::vector<TraceSnapshot> snapshots;
 };
 
 struct TraceMemoryCapture {
-    enum class Kind : std::uint32_t { Absolute = 0, GpRegister = 1, Sp = 2, Pc = 3 };
+    enum class Kind : std::uint32_t { Absolute = 0, GpRegister = 1, Sp = 2, Pc = 3, TpidrEl0 = 4 };
     Kind kind = Kind::Absolute;
     std::uint64_t address = 0;
     std::uint32_t reg_index = 0;
@@ -817,6 +847,12 @@ struct TraceMemoryCapture {
     std::uint32_t before = 0;
     std::uint32_t after = 0;
     std::uint32_t length = 0;
+    std::vector<std::int64_t> pointer_offsets;
+};
+
+struct TraceBreakpointCapture {
+    std::uint32_t register_mask = 0x7fffffffU;
+    std::vector<TraceMemoryCapture> memory;
 };
 
 struct TraceSessionState {
@@ -831,11 +867,40 @@ struct TraceSessionState {
     std::uint64_t expected_sequence = 0;
     std::string reason;
     std::string output_path;
+    std::string run_id;
     std::vector<pid_t> tids;
     std::vector<std::uint32_t> breakpoint_ids;
     std::vector<TraceMemoryCapture> memory;
     std::vector<TraceEventRecord> events;
     std::size_t consumed = 0;
+    bool sequence_gap = false;
+    bool writer_failed = false;
+    bool capture_failed = false;
+    bool capture_simd = false;
+    std::string consistency = "thread_only";
+    std::uint32_t consistency_timeout_ms = 200;
+    bool stats_available = true;
+    std::uint64_t dropped_start = 0, dropped_end = 0, bridge_dropped = 0;
+    std::uint64_t capture_latency_ns = 0, resume_latency_ns = 0;
+    std::uint64_t memory_bytes = 0, disk_bytes = 0, memory_quota = 256ULL * 1024 * 1024;
+    std::uint64_t maps_revision = 0;
+    std::uint32_t register_mask = 0x7fffffffU, recent_limit = 256;
+    std::string retention = "memory";
+    std::vector<MapRegion> maps;
+    std::map<std::uint64_t, std::vector<MapRegion>> maps_history;
+    std::uint64_t history_bytes = 0, blob_index_bytes = 0;
+    std::map<std::string, std::pair<std::uint64_t, std::uint32_t>> blob_index;
+    std::shared_ptr<FILE> page_blob;
+    std::string blob_partial;
+    std::map<std::uint32_t, TraceBreakpointCapture> bindings;
+    std::vector<std::uint64_t> disk_offsets;
+    std::vector<std::uint32_t> disk_lengths;
+    std::uint64_t event_count = 0;
+    std::uint64_t last_flush_count = 0;
+    std::shared_ptr<FILE> writer;
+    std::shared_ptr<FILE> spool;
+    std::string writer_partial, spool_partial;
+    std::vector<std::uint32_t> owned_breakpoints;
     std::chrono::steady_clock::time_point started_at;
 };
 
@@ -862,8 +927,8 @@ public:
         hello.u32(version_.kernel_abi);
         hello.u32(version_.feature_flags);
         hello.u32(AKDBG_MAX_READ);
-        hello.u32(64);
-        hello.u32(256);
+        hello.u32(AKDBG_MAX_BREAKPOINTS);
+        hello.u32(AKDBG_EVENT_CAPACITY);
         struct utsname kernel{};
         hello.string(uname(&kernel) == 0 ? kernel.release : "unknown");
         char model[PROP_VALUE_MAX]{};
@@ -876,13 +941,20 @@ public:
             std::cerr << "publish connection state failed: " << std::strerror(errno) << '\n';
         }
 
+        if (!start_disconnect_watchdog()) return true;
+        worker_thread_ = std::thread([this] { capture_loop(); });
         event_thread_ = std::thread([this] { event_loop(); });
         while (!g_stop.load() && receive_frame(client_fd_, &frame)) {
             if (frame.header.request_id == 0 || frame.header.flags != 0) break;
+            wire_version_ = frame.header.version;
             dispatch(frame);
         }
         return true;
     }
+
+#ifdef AKDBG_BRIDGE_SELF_TEST
+#include "tests/self_test.inc"
+#endif
 
 private:
     bool authenticate(const std::vector<std::uint8_t>& received) const {
@@ -982,6 +1054,10 @@ private:
                 case Command::TraceSessionExport:
                     handle_trace_session_export(frame.header, reader);
                     break;
+                case Command::BreakpointCoverage:
+                    reader.done(); handle_breakpoint_coverage(frame.header); break;
+                case Command::TraceSessionMaps:
+                    handle_trace_session_maps(frame.header, reader); break;
                 default:
                     send_error(frame.header, -ENOTSUP, "unsupported bridge command");
                     break;
@@ -1325,7 +1401,7 @@ private:
     void install_breakpoint(const FrameHeader& header, std::uint64_t address,
                             std::uint32_t type, std::uint32_t length,
                             bool all_threads, std::vector<pid_t> tids,
-                            std::optional<std::uint64_t> expected_thread_start = std::nullopt) {
+                            std::optional<std::uint64_t> expected_thread_start = std::nullopt, bool future_threads = false) {
         if (!selected_summary()) {
             send_error(header, -ESRCH, "selected process exited or PID was reused");
             return;
@@ -1350,6 +1426,12 @@ private:
             record.type = type;
             record.length = length;
             record.all_threads = all_threads;
+            record.future_threads = future_threads;
+            std::size_t installed_handles = retained_handles_.size();
+            for (const auto& item : breakpoints_) installed_handles += item.second.handles.size();
+            if (installed_handles + tids.size() > 64) {
+                send_error(header, -ENOSPC, "breakpoint handle budget exceeds kernel capacity 64"); return;
+            }
             for (pid_t tid : tids) {
                 const auto before = read_process_summary(tid);
                 if (!before || before->tgid != selected_pid_ || !selected_summary() ||
@@ -1368,6 +1450,7 @@ private:
                     break;
                 }
                 record.handles.emplace_back(tid, request.handle);
+                record.thread_identities[tid] = before->start_time_ticks;
                 handle_to_logical_[request.handle] = record.id;
                 const auto after = read_process_summary(tid);
                 if (!after || after->tgid != selected_pid_ ||
@@ -1395,6 +1478,12 @@ private:
             }
             return;
         }
+        {
+            std::lock_guard<std::mutex> lock(trace_mutex_);
+            if (trace_.active && (trace_.breakpoint_ids.empty() ||
+                std::find(trace_.breakpoint_ids.begin(), trace_.breakpoint_ids.end(), record.id) != trace_.breakpoint_ids.end()))
+                trace_.owned_breakpoints.push_back(record.id);
+        }
         Writer response;
         write_breakpoint(response, record);
         send_response(header, 0, response);
@@ -1404,11 +1493,11 @@ private:
         const std::uint64_t address = reader.u64();
         const std::uint32_t type = reader.u32();
         const std::uint32_t length = reader.u32();
-        const bool all_threads = reader.u32() != 0;
+        const auto scope = reader.u32();
         reader.done();
-        install_breakpoint(header, address, type, length, all_threads,
-                           all_threads ? list_task_ids(selected_pid_)
-                                       : std::vector<pid_t>{selected_pid_});
+        if (scope > (header.version >= 10 ? 2U : 1U)) throw BridgeError(-EINVAL, "invalid breakpoint thread scope");
+        install_breakpoint(header, address, type, length, scope != 0,
+                           scope != 0 ? list_task_ids(selected_pid_) : std::vector<pid_t>{selected_pid_}, std::nullopt, scope == 2);
     }
 
     void handle_set_thread_breakpoint(const FrameHeader& header, Reader& reader) {
@@ -1942,7 +2031,7 @@ private:
 
     static void initialize_header(akdbg_header& header, std::uint32_t command) {
         header.magic = AKDBG_PROTOCOL_MAGIC;
-        header.abi_version = AKDBG_ABI_VERSION;
+        header.abi_version = 9;
         header.command = command;
     }
 
@@ -2054,41 +2143,48 @@ private:
         std::vector<WatchRecord> snapshot;
         {
             std::lock_guard<std::mutex> lock(breakpoints_mutex_);
-            for (const auto& [id, watch] : watches_) {
-                (void)id;
-                snapshot.push_back(watch);
-            }
+            for (const auto& [id, watch] : watches_) { (void)id; snapshot.push_back(watch); }
         }
         int first_error = 0;
         for (const auto& watch : snapshot) {
-            akdbg_watch_clear request{};
-            initialize_header(request.hdr, AKDBG_CMD_CLEAR_WATCH);
+            akdbg_watch_clear request{}; initialize_header(request.hdr, AKDBG_CMD_CLEAR_WATCH);
             request.handle = watch.kernel_handle;
             int result;
-            do {
-                result = ioctl(device_fd_, AKDBG_IOC_CLEAR_WATCH, &request);
-            } while (result != 0 && errno == EINTR);
-            if (result != 0 && errno != ENOENT && first_error == 0)
-                first_error = -errno;
+            do { result = ioctl(device_fd_, AKDBG_IOC_CLEAR_WATCH, &request); } while (result != 0 && errno == EINTR);
+            if (result == 0 || errno == ENOENT) {
+                std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+                watches_.erase(watch.id); watch_handle_to_logical_.erase(watch.kernel_handle);
+            } else if (first_error == 0) first_error = -errno;
         }
-        std::lock_guard<std::mutex> lock(breakpoints_mutex_);
-        watches_.clear();
-        watch_handle_to_logical_.clear();
         return first_error;
     }
 
     std::uint64_t resolve_capture_address(const TraceMemoryCapture& capture,
-                                          const std::uint64_t* regs, std::uint64_t pc, std::uint64_t sp) const {
+                                          const std::uint64_t* regs, std::uint64_t pc, std::uint64_t sp, std::uint64_t tls) {
         std::uint64_t base = 0;
         switch (capture.kind) {
             case TraceMemoryCapture::Kind::Absolute: base = capture.address; break;
-            case TraceMemoryCapture::Kind::GpRegister: base = regs[capture.reg_index % AKDBG_GP_REG_COUNT]; break;
+            case TraceMemoryCapture::Kind::GpRegister: base = regs[capture.reg_index]; break;
             case TraceMemoryCapture::Kind::Sp: base = sp; break;
             case TraceMemoryCapture::Kind::Pc: base = pc; break;
+            case TraceMemoryCapture::Kind::TpidrEl0: base = tls; break;
         }
-        const std::int64_t adjusted = static_cast<std::int64_t>(base) + capture.offset -
-                                      static_cast<std::int64_t>(capture.before);
-        return adjusted < 0 ? 0 : static_cast<std::uint64_t>(adjusted);
+        auto add_offset = [](std::uint64_t value, std::int64_t offset) {
+            if (offset >= 0) {
+                if (value > UINT64_MAX - static_cast<std::uint64_t>(offset)) return std::uint64_t{0};
+                return value + static_cast<std::uint64_t>(offset);
+            }
+            const auto magnitude = static_cast<std::uint64_t>(-(offset + 1)) + 1;
+            return value < magnitude ? std::uint64_t{0} : value - magnitude;
+        };
+        for (auto offset : capture.pointer_offsets) {
+            const auto pointer = capture_snapshot(add_offset(base, offset), 8, trace_.maps);
+            if (pointer.bytes_read != 8) return 0;
+            std::memcpy(&base, pointer.data.data(), 8);
+            base = le64toh(base);
+        }
+        base = add_offset(base, capture.offset);
+        return base < capture.before ? 0 : base - capture.before;
     }
 
     TraceSnapshot capture_snapshot(std::uint64_t address, std::uint32_t length,
@@ -2096,6 +2192,7 @@ private:
         TraceSnapshot snapshot;
         snapshot.address = address;
         snapshot.requested = length;
+        snapshot.maps_revision = trace_.maps_revision;
         if (length == 0 || length > AKDBG_MAX_READ) {
             snapshot.status = -EINVAL;
             return snapshot;
@@ -2150,319 +2247,141 @@ private:
         return 0;
     }
 
-    void append_trace_jsonl(const TraceEventRecord& event) {
-        if (trace_.output_path.empty()) return;
-        std::ofstream file(trace_.output_path, std::ios::app);
-        if (!file) return;
-        file << "{\"sequence\":" << event.sequence
-             << ",\"timestamp_ns\":" << event.timestamp_ns
-             << ",\"pid\":" << event.pid
-             << ",\"tid\":" << event.tid
-             << ",\"process_start_time_ticks\":" << event.process_start_time
-             << ",\"breakpoint_id\":" << event.breakpoint_id
-             << ",\"runtime_pc\":" << event.pc
-             << ",\"sp\":" << event.sp
-             << ",\"sequence_gap\":" << (event.sequence_gap ? "true" : "false")
-             << ",\"registers\":{";
-        bool first_reg = true;
-        for (std::uint32_t index = 0; index < AKDBG_GP_REG_COUNT; ++index) {
-            if (!first_reg) file << ',';
-            first_reg = false;
-            file << "\"x" << index << "\":" << event.regs[index];
-        }
-        file << ",\"pc\":" << event.pc << ",\"pstate\":" << event.pstate
-             << ",\"tpidr_el0\":" << event.tpidr_el0 << "}"
-             << ",\"snapshots\":[";
-        for (std::size_t index = 0; index < event.snapshots.size(); ++index) {
-            if (index != 0) file << ',';
-            const auto& snapshot = event.snapshots[index];
-            file << "{\"address\":" << snapshot.address
-                 << ",\"bytes_read\":" << snapshot.bytes_read
-                 << ",\"status\":" << snapshot.status
-                 << ",\"permissions\":\"" << snapshot.permissions
-                 << "\",\"path\":\"" << snapshot.path
-                 << "\",\"data_hex\":\"" << hex_encode(snapshot.data) << "\"}";
-        }
-        file << "]}\n";
-    }
+#include "trace_methods.inc"
 
-    void finalize_trace(const std::string& reason) {
-        std::lock_guard<std::mutex> lock(trace_mutex_);
-        if (!trace_.active) return;
-        trace_.active = false;
-        trace_.complete = true;
-        trace_.reason = reason;
-    }
-
-    void handle_trace_capture_and_resume(const akdbg_event& event, std::uint32_t logical_id,
-                                         std::uint64_t process_start_time) {
-        std::lock_guard<std::mutex> lock(trace_mutex_);
-        if (!trace_.active || trace_.complete) return;
-        const bool tid_ok = trace_.tids.empty() ||
-            std::find(trace_.tids.begin(), trace_.tids.end(), event.tid) != trace_.tids.end();
-        const bool bp_ok = trace_.breakpoint_ids.empty() ||
-            std::find(trace_.breakpoint_ids.begin(), trace_.breakpoint_ids.end(), logical_id) != trace_.breakpoint_ids.end();
-        if (!tid_ok || !bp_ok) {
-            resume_trace_thread(logical_id, event.tid, event.handle);
-            return;
-        }
-        const std::vector<MapRegion> maps = read_maps(selected_pid_);
-        TraceEventRecord record;
-        record.sequence = event.sequence;
-        record.timestamp_ns = event.timestamp_ns;
-        record.pid = event.pid;
-        record.tid = event.tid;
-        record.process_start_time = process_start_time;
-        record.breakpoint_id = logical_id;
-        record.address = event.address;
-        record.pc = event.pc;
-        record.sp = event.sp;
-        record.stop_reason = event.stop_reason;
-        record.pstate = event.pstate;
-        record.tpidr_el0 = event.tpidr_el0;
-        std::memcpy(record.regs, event.regs, sizeof(event.regs));
-        if (trace_.expected_sequence != 0 && event.sequence != trace_.expected_sequence)
-            record.sequence_gap = true;
-        trace_.expected_sequence = event.sequence + 1;
-        if (trace_.first_sequence == 0) trace_.first_sequence = event.sequence;
-        trace_.last_sequence = event.sequence;
-        for (const auto& capture : trace_.memory) {
-            const std::uint64_t address = resolve_capture_address(capture, record.regs, event.pc, event.sp);
-            const std::uint32_t length = capture.length != 0
-                ? capture.length : capture.before + capture.after;
-            record.snapshots.push_back(capture_snapshot(address, length, maps));
-        }
-        trace_.events.push_back(std::move(record));
-        const auto& retained = trace_.events.back();
-        append_trace_jsonl(retained);
-        const bool limit_reached = trace_.events.size() >= trace_.max_events;
-        const bool duration_reached = std::chrono::steady_clock::now() - trace_.started_at >=
-                                      std::chrono::milliseconds(trace_.max_duration_ms);
-        if (limit_reached || duration_reached) {
-            trace_.active = false;
-            trace_.complete = true;
-            trace_.reason = limit_reached ? "max_events" : "max_duration";
-            if (trace_.auto_continue)
-                resume_trace_thread(logical_id, event.tid, event.handle);
-            return;
-        }
-        if (trace_.auto_continue) {
-            const int status = resume_trace_thread(logical_id, event.tid, event.handle);
-            if (status != 0) {
-                trace_.active = false;
-                trace_.complete = true;
-                trace_.reason = "resume_failed:" + std::string(std::strerror(-status));
-            }
-        }
-    }
-
-    void handle_start_trace_session(const FrameHeader& header, Reader& reader) {
-        const std::uint32_t max_events = reader.u32();
-        const std::uint32_t max_duration_ms = reader.u32();
-        const bool auto_continue = reader.u32() != 0;
-        const bool stop_on_process_exit = reader.u32() != 0;
-        const std::uint32_t tid_count = reader.u32();
-        std::vector<pid_t> tids;
-        for (std::uint32_t index = 0; index < tid_count; ++index) tids.push_back(reader.i32());
-        const std::uint32_t bp_count = reader.u32();
-        std::vector<std::uint32_t> breakpoint_ids;
-        for (std::uint32_t index = 0; index < bp_count; ++index) breakpoint_ids.push_back(reader.u32());
-        const std::uint32_t memory_count = reader.u32();
-        std::vector<TraceMemoryCapture> memory;
-        for (std::uint32_t index = 0; index < memory_count; ++index) {
-            TraceMemoryCapture capture;
-            capture.kind = static_cast<TraceMemoryCapture::Kind>(reader.u32());
-            capture.address = reader.u64();
-            capture.reg_index = reader.u32();
-            capture.offset = static_cast<std::int64_t>(reader.u64());
-            capture.before = reader.u32();
-            capture.after = reader.u32();
-            capture.length = reader.u32();
-            if (capture.kind > TraceMemoryCapture::Kind::Pc ||
-                capture.reg_index >= AKDBG_GP_REG_COUNT ||
-                capture.length > AKDBG_MAX_READ ||
-                (capture.before + capture.after) > AKDBG_MAX_READ) {
-                send_error(header, -EINVAL, "invalid trace memory capture");
-                return;
-            }
-            memory.push_back(capture);
-        }
-        const std::string output_path = reader.string();
-        reader.done();
-        if (max_events == 0 || max_events > 100000 || max_duration_ms == 0 || max_duration_ms > 3600000) {
-            send_error(header, -EINVAL, "invalid trace session limits");
-            return;
-        }
-        if (!selected_summary()) {
-            send_error(header, -ESRCH, "selected process exited or PID was reused");
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(trace_mutex_);
-            trace_ = TraceSessionState{};
-            trace_.active = true;
-            trace_.max_events = max_events;
-            trace_.max_duration_ms = max_duration_ms;
-            trace_.auto_continue = auto_continue;
-            trace_.stop_on_process_exit = stop_on_process_exit;
-            trace_.tids = std::move(tids);
-            trace_.breakpoint_ids = std::move(breakpoint_ids);
-            trace_.memory = std::move(memory);
-            trace_.output_path = output_path;
-            trace_.started_at = std::chrono::steady_clock::now();
-            if (!output_path.empty()) {
-                std::ofstream file(output_path, std::ios::trunc);
-            }
-        }
+    void handle_breakpoint_coverage(const FrameHeader& header) {
+        if (header.version < 10) throw BridgeError(-ENOTSUP, "thread coverage requires wire 10");
         Writer response;
-        response.u32(1);
+        std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+        response.u32(static_cast<std::uint32_t>(breakpoints_.size()));
+        for (const auto& [id, bp] : breakpoints_) {
+            response.u32(id); response.u32(bp.future_threads ? 2 : bp.all_threads ? 1 : 0);
+            response.u32(static_cast<std::uint32_t>(bp.thread_identities.size()));
+            for (const auto& [tid, identity] : bp.thread_identities) { response.i32(tid); response.u64(identity); }
+            response.u32(static_cast<std::uint32_t>(bp.thread_failures.size()));
+            for (const auto& [tid, failure] : bp.thread_failures) { response.i32(tid); response.i32(failure); }
+        }
         send_response(header, 0, response);
     }
 
-    void handle_trace_session_status(const FrameHeader& header) {
-        // Query kernel-side drop counter outside the session lock; ioctl may sleep.
-        std::uint64_t dropped_events = 0;
-        akdbg_stats stats{};
-        initialize_header(stats.hdr, AKDBG_CMD_GET_STATS);
-        if (ioctl(device_fd_, AKDBG_IOC_GET_STATS, &stats) == 0)
-            dropped_events = stats.dropped_events;
-        std::lock_guard<std::mutex> lock(trace_mutex_);
-        Writer response;
-        response.u32(trace_.active ? 1 : 0);
-        response.u32(trace_.complete ? 1 : 0);
-        response.u32(static_cast<std::uint32_t>(trace_.events.size()));
-        response.u32(trace_.events.empty() ? 0 : (trace_.events.back().sequence_gap ? 1 : 0));
-        response.u64(trace_.first_sequence);
-        response.u64(trace_.last_sequence);
-        response.string(trace_.reason);
-        response.u64(dropped_events);
-        send_response(header, 0, response);
-    }
-
-    void handle_trace_session_events(const FrameHeader& header, Reader& reader) {
-        const std::uint32_t mode = reader.u32();
-        const std::uint32_t limit = reader.u32();
-        reader.done();
-        if (limit == 0 || limit > 10000) {
-            send_error(header, -EINVAL, "invalid trace event limit");
-            return;
-        }
-        std::lock_guard<std::mutex> lock(trace_mutex_);
-        const std::size_t total = trace_.events.size();
-        const std::size_t start = mode == 1 ? trace_.consumed : 0;
-        const std::size_t end = std::min(start + limit, total);
-        Writer response;
-        response.u32(static_cast<std::uint32_t>(total));
-        response.u32(static_cast<std::uint32_t>(end - start));
-        response.u32(static_cast<std::uint32_t>(end));
-        for (std::size_t index = start; index < end; ++index) {
-            const auto& event = trace_.events[index];
-            response.u64(event.sequence);
-            response.u64(event.timestamp_ns);
-            response.i32(event.pid);
-            response.i32(event.tid);
-            response.u64(event.process_start_time);
-            response.u32(event.breakpoint_id);
-            response.u64(event.address);
-            response.u64(event.pc);
-            response.u64(event.sp);
-            response.u32(event.stop_reason);
-            response.u32(event.sequence_gap ? 1 : 0);
-            response.u32(AKDBG_GP_REG_COUNT);
-            for (std::uint32_t reg = 0; reg < AKDBG_GP_REG_COUNT; ++reg)
-                response.u64(event.regs[reg]);
-            response.u64(event.pstate);
-            response.u64(event.tpidr_el0);
-            response.u32(static_cast<std::uint32_t>(event.snapshots.size()));
-            for (const auto& snapshot : event.snapshots) {
-                response.u64(snapshot.address);
-                response.u64(snapshot.vma_start);
-                response.u64(snapshot.vma_end);
-                response.u32(snapshot.requested);
-                response.u32(snapshot.bytes_read);
-                response.i32(snapshot.status);
-                response.string(snapshot.permissions);
-                response.string(snapshot.path);
-                response.u32(static_cast<std::uint32_t>(snapshot.data.size()));
-                response.bytes(snapshot.data.data(), snapshot.data.size());
+    void update_future_thread_breakpoints(const akdbg_event& event) {
+        if (event.pid != selected_pid_) return;
+        std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+        if (event.stop_reason == 101) {
+            for (auto& [id, bp] : breakpoints_) {
+                (void)id;
+                bp.thread_identities.erase(event.tid); bp.thread_failures.erase(event.tid);
+                for (auto it = bp.handles.begin(); it != bp.handles.end();) {
+                    if (it->first != event.tid) { ++it; continue; }
+                    akdbg_breakpoint_clear request{}; initialize_header(request.hdr, AKDBG_CMD_CLEAR_BREAKPOINT); request.handle = it->second;
+                    const int result = ioctl(device_fd_, AKDBG_IOC_CLEAR_BREAKPOINT, &request);
+                    if (result != 0 && errno != ENOENT) { bp.thread_failures[event.tid] = -errno; ++it; }
+                    else { handle_to_logical_.erase(it->second); stopped_handles_.erase({bp.id, event.tid}); retained_handles_.erase({bp.id, event.tid}); it = bp.handles.erase(it); }
+                }
             }
-        }
-        if (mode == 1) trace_.consumed = end;
-        send_response(header, 0, response);
-    }
-
-    void handle_trace_session_stop(const FrameHeader& header) {
-        finalize_trace("stopped_by_client");
-        send_response(header, 0, Writer{});
-    }
-
-    void handle_trace_session_export(const FrameHeader& header, Reader& reader) {
-        const std::string output_path = reader.string();
-        reader.done();
-        if (output_path.empty()) {
-            send_error(header, -EINVAL, "export path is required");
             return;
         }
-        std::lock_guard<std::mutex> lock(trace_mutex_);
-        std::ofstream file(output_path, std::ios::trunc);
-        if (!file) {
-            send_error(header, -errno, "open export file");
-            return;
-        }
-        file << "{\"format_version\":1,\"architecture\":\"aarch64\",\"events\":[";
-        for (std::size_t index = 0; index < trace_.events.size(); ++index) {
-            if (index != 0) file << ',';
-            const auto& event = trace_.events[index];
-            file << "{\"sequence\":" << event.sequence
-                 << ",\"pid\":" << event.pid
-                 << ",\"tid\":" << event.tid
-                 << ",\"breakpoint_id\":" << event.breakpoint_id
-                 << ",\"pc\":" << event.pc
-                 << ",\"sp\":" << event.sp
-                 << ",\"snapshots\":[";
-            for (std::size_t s = 0; s < event.snapshots.size(); ++s) {
-                if (s != 0) file << ',';
-                const auto& snapshot = event.snapshots[s];
-                file << "{\"address\":" << snapshot.address
-                     << ",\"bytes_read\":" << snapshot.bytes_read
-                     << ",\"status\":" << snapshot.status
-                     << ",\"permissions\":\"" << snapshot.permissions
-                     << "\",\"path\":\"" << snapshot.path
-                     << "\",\"data_base64\":\"" << hex_encode(snapshot.data) << "\"}";
+        if (event.stop_reason != 100 || !selected_summary()) return;
+        const auto before = read_process_summary(event.tid);
+        if (!before || before->tgid != selected_pid_) return;
+        for (auto& [id, bp] : breakpoints_) {
+            if (!bp.future_threads) continue;
+            const auto identity = bp.thread_identities.find(event.tid);
+            if (identity != bp.thread_identities.end() && identity->second == before->start_time_ticks) continue;
+            // A lost exit event must not make a recycled TID look covered.
+            bool stale_cleanup_failed = false;
+            for (auto existing = bp.handles.begin(); existing != bp.handles.end();) {
+                if (existing->first != event.tid) { ++existing; continue; }
+                akdbg_breakpoint_clear stale{}; initialize_header(stale.hdr, AKDBG_CMD_CLEAR_BREAKPOINT); stale.handle = existing->second;
+                const int result = ioctl(device_fd_, AKDBG_IOC_CLEAR_BREAKPOINT, &stale);
+                if (result != 0 && errno != ENOENT) {
+                    bp.thread_failures[event.tid] = -errno; stale_cleanup_failed = true; ++existing;
+                } else {
+                    handle_to_logical_.erase(existing->second); stopped_handles_.erase({id, event.tid});
+                    retained_handles_.erase({id, event.tid}); existing = bp.handles.erase(existing);
+                }
             }
-            file << "]}";
-        }
-        file << "]}";
-        const bool ok = static_cast<bool>(file);
-        if (!ok) send_error(header, -errno, "write export file");
-        else {
-            Writer response;
-            response.u32(static_cast<std::uint32_t>(trace_.events.size()));
-            send_response(header, 0, response);
+            bp.thread_identities.erase(event.tid);
+            if (stale_cleanup_failed) continue;
+            akdbg_breakpoint_request request{}; initialize_header(request.hdr, AKDBG_CMD_SET_BREAKPOINT);
+            request.tid = event.tid; request.address = bp.address; request.type = bp.type; request.length = bp.length;
+            if (ioctl(device_fd_, AKDBG_IOC_SET_BREAKPOINT, &request) != 0) { bp.thread_failures[event.tid] = -errno; continue; }
+            const auto after = read_process_summary(event.tid);
+            if (!after || after->tgid != selected_pid_ || after->start_time_ticks != before->start_time_ticks) {
+                akdbg_breakpoint_clear clear{}; initialize_header(clear.hdr, AKDBG_CMD_CLEAR_BREAKPOINT); clear.handle = request.handle;
+                if (ioctl(device_fd_, AKDBG_IOC_CLEAR_BREAKPOINT, &clear) != 0 && errno != ENOENT) {
+                    bp.handles.emplace_back(event.tid, request.handle); handle_to_logical_[request.handle] = id;
+                }
+                bp.thread_failures[event.tid] = -ESTALE; continue;
+            }
+            bp.handles.emplace_back(event.tid, request.handle); bp.thread_identities[event.tid] = after->start_time_ticks;
+            bp.thread_failures.erase(event.tid); handle_to_logical_[request.handle] = id;
         }
     }
 
     void event_loop() {
+        // Single reader drains the kernel ring; a bounded blocking queue preserves every event.
+        // Capture work and socket writes never run on this thread.
+        if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5) != 0)
+            std::cerr << "reader priority unchanged: " << std::strerror(errno) << '\n';
         while (!stopping_.load() && !g_stop.load()) {
             pollfd descriptor{device_fd_, POLLIN, 0};
-            const int ready = poll(&descriptor, 1, 250);
-            if (ready < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (ready == 0 || (descriptor.revents & POLLIN) == 0) {
-                bool finalize_exit = false;
-                {
-                    std::lock_guard<std::mutex> lock(trace_mutex_);
-                    if (trace_.active && trace_.stop_on_process_exit && !selected_summary())
-                        finalize_exit = true;
-                }
-                if (finalize_exit) finalize_trace("process_exit");
-                continue;
-            }
+            const int ready = poll(&descriptor, 1, 100);
+            if (ready < 0) { if (errno == EINTR) continue; break; }
+            if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) break;
+            if (ready == 0 || (descriptor.revents & POLLIN) == 0) continue;
             akdbg_event event{};
             const ssize_t size = read(device_fd_, &event, sizeof(event));
-            if (size != static_cast<ssize_t>(sizeof(event))) continue;
+            if (size < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (size != static_cast<ssize_t>(sizeof(event))) break;
+            timespec now{};
+            if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+                const auto current = static_cast<std::uint64_t>(now.tv_sec) * 1000000000ULL + now.tv_nsec;
+                if (current >= event.timestamp_ns) reader_latency_ns_.store(std::max(reader_latency_ns_.load(), static_cast<std::uint64_t>(current - event.timestamp_ns)));
+            }
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            while (work_queue_.size() >= kWorkCapacity && !stopping_.load() && !g_stop.load())
+                queue_space_.wait_for(lock, std::chrono::milliseconds(100));
+            if (stopping_.load() || g_stop.load()) break;
+            work_queue_.push_back(event);
+            queue_high_watermark_.store(std::max(queue_high_watermark_.load(), static_cast<std::uint32_t>(work_queue_.size())));
+            lock.unlock(); queue_ready_.notify_one();
+        }
+        stopping_.store(true); queue_ready_.notify_all(); queue_space_.notify_all(); shutdown(client_fd_, SHUT_RDWR);
+    }
+
+    void capture_loop() {
+        while (!stopping_.load() && !g_stop.load()) {
+            akdbg_event event{};
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex_);
+                queue_ready_.wait_for(lock, std::chrono::milliseconds(100), [this] { return !work_queue_.empty() || stopping_.load(); });
+                if (stopping_.load()) break;
+                if (work_queue_.empty()) {
+                    lock.unlock();
+                    std::lock_guard<std::mutex> trace_lock(trace_mutex_);
+                    if (trace_.active) {
+                        if (trace_.stop_on_process_exit && !selected_summary()) finalize_trace_locked("process_exit");
+                        else if (std::chrono::steady_clock::now() - trace_.started_at >= std::chrono::milliseconds(trace_.max_duration_ms))
+                            finalize_trace_locked("max_duration");
+                        else if (trace_.writer && fflush(trace_.writer.get()) != 0) {
+                            trace_.writer_failed = true; finalize_trace_locked("writer_failed");
+                        }
+                    }
+                    continue;
+                }
+                event = work_queue_.front(); work_queue_.pop_front();
+            }
+            queue_space_.notify_one();
+            {
+                std::lock_guard<std::mutex> lock(trace_mutex_);
+                if (trace_.active && reader_expected_sequence_ && reader_expected_sequence_ != event.sequence) trace_.sequence_gap = true;
+                reader_expected_sequence_ = event.sequence + 1;
+                if (trace_.active && event.stop_reason == AKDBG_STOP_LIBRARY) {
+                    try { refresh_trace_maps_locked(); }
+                    catch (const std::exception& error) { finalize_trace_locked(error.what()); }
+                }
+            }
             if (event.event_flags & AKDBG_EVENT_WATCH_EXPIRED) {
                 akdbg_watch_clear clear_request{};
                 initialize_header(clear_request.hdr, AKDBG_CMD_CLEAR_WATCH);
@@ -2490,9 +2409,15 @@ private:
                 continue;
             }
             if (event.event_flags & AKDBG_EVENT_LIFECYCLE) {
+                update_future_thread_breakpoints(event);
                 std::uint64_t start_time = 0;
                 const auto summary = read_process_summary(event.pid);
                 if (summary) start_time = summary->start_time_ticks;
+                {
+                    std::lock_guard<std::mutex> lock(trace_mutex_);
+                    if (trace_.active && event.pid == selected_pid_ && event.stop_reason == 102)
+                        finalize_trace_locked("process_exit");
+                }
                 Writer payload;
                 payload.u64(event.sequence);
                 payload.u64(event.timestamp_ns);
@@ -2552,7 +2477,16 @@ private:
                 }
                 if (trace_owns) {
                     handle_trace_capture_and_resume(event, logical_id, process_start_time);
-                    continue;
+                    bool notify_stop = false;
+                    {
+                        std::lock_guard<std::mutex> lock(trace_mutex_);
+                        notify_stop = trace_.active && !trace_.auto_continue &&
+                            (trace_.tids.empty() || std::find(trace_.tids.begin(), trace_.tids.end(), event.tid) != trace_.tids.end()) &&
+                            (trace_.breakpoint_ids.empty() || std::find(trace_.breakpoint_ids.begin(), trace_.breakpoint_ids.end(), logical_id) != trace_.breakpoint_ids.end());
+                    }
+                    if (!notify_stop) continue;
+                    // Manual continuation needs the normal stop notification so callers can
+                    // prove ownership before reading additional state or resuming this TID.
                 }
             }
             Writer payload;
@@ -2597,7 +2531,7 @@ private:
         if (payload.data().size() > akdbg::kMaxPayload) return false;
         FrameHeader header{};
         header.magic = htole32(akdbg::kWireMagic);
-        header.version = htole16(akdbg::kWireVersion);
+        header.version = htole16(wire_version_.load());
         header.command = htole16(static_cast<std::uint16_t>(command));
         header.request_id = htole32(request_id);
         header.status = static_cast<std::int32_t>(htole32(static_cast<std::uint32_t>(status)));
@@ -2618,10 +2552,44 @@ private:
         return sent;
     }
 
+    bool start_disconnect_watchdog() {
+        // Keep a separate reference to this socket so descriptor reuse cannot make
+        // the monitor observe an unrelated connection. No target/session lock is used.
+        const int monitored_fd = fcntl(client_fd_, F_DUPFD_CLOEXEC, 0);
+        if (monitored_fd < 0) return false;
+        try {
+            watchdog_thread_ = std::thread([this, monitored_fd] {
+                std::optional<std::chrono::steady_clock::time_point> deadline;
+                while (!cleanup_finished_.load()) {
+                    pollfd descriptor{monitored_fd, POLLRDHUP, 0};
+                    const int result = poll(&descriptor, 1, 100);
+                    const bool disconnected = result > 0 && (descriptor.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL));
+                    if (!deadline && (disconnected || g_stop.load() || stopping_.load() || (result < 0 && errno != EINTR))) {
+                        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+                        stopping_.store(true);
+                        shutdown(monitored_fd, SHUT_RDWR);
+                        queue_ready_.notify_all(); queue_space_.notify_all();
+                    }
+                    // A stalled worker can block join/cleanup. Exit without destructors
+                    // or logging locks so the kernel releases this process's owner fd.
+                    if (deadline && !cleanup_finished_.load() && std::chrono::steady_clock::now() >= *deadline)
+                        _exit(21);
+                    if (deadline) usleep(10000); // HUP remains ready; avoid spinning during the grace period.
+                }
+                close(monitored_fd);
+            });
+        } catch (...) { close(monitored_fd); return false; }
+        return true;
+    }
+
     void stop() {
         if (stop_called_.exchange(true)) return;
         stopping_.store(true);
         shutdown(client_fd_, SHUT_RDWR);
+        queue_ready_.notify_all(); queue_space_.notify_all();
+        if (event_thread_.joinable()) event_thread_.join();
+        if (worker_thread_.joinable()) worker_thread_.join();
+        finalize_trace("disconnected");
         const int clear_status = clear_all_breakpoints();
         if (clear_status != 0) {
             std::cerr << "failed to clear all hardware breakpoints: "
@@ -2632,7 +2600,8 @@ private:
             std::cerr << "failed to clear early-attach rules: "
                       << std::strerror(-watch_status) << '\n';
         }
-        if (event_thread_.joinable()) event_thread_.join();
+        cleanup_finished_.store(true);
+        if (watchdog_thread_.joinable()) watchdog_thread_.join();
     }
 
     int client_fd_;
@@ -2644,7 +2613,18 @@ private:
     std::uint64_t selected_start_time_ = 0;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> stop_called_{false};
+    std::atomic<bool> cleanup_finished_{false};
     std::thread event_thread_;
+    std::thread worker_thread_;
+    std::thread watchdog_thread_;
+    std::atomic<std::uint16_t> wire_version_{9};
+    std::mutex queue_mutex_;
+    std::condition_variable queue_ready_, queue_space_;
+    std::deque<akdbg_event> work_queue_;
+    static constexpr std::size_t kWorkCapacity = 4096;
+    std::atomic<std::uint32_t> queue_high_watermark_{0};
+    std::atomic<std::uint64_t> reader_latency_ns_{0};
+    std::uint64_t reader_expected_sequence_ = 0;
     std::mutex send_mutex_;
     std::mutex breakpoints_mutex_;
     std::uint32_t next_logical_id_ = 1;
@@ -2808,6 +2788,9 @@ int create_server(const std::string& socket_name) {
 
 }  // namespace
 
+#ifdef AKDBG_BRIDGE_SELF_TEST
+#define main bridge_production_main
+#endif
 int main(int argc, char** argv) {
     std::string socket_name;
     std::string token_path;
@@ -2869,7 +2852,7 @@ int main(int argc, char** argv) {
     }
     akdbg_version version{};
     version.hdr.magic = AKDBG_PROTOCOL_MAGIC;
-    version.hdr.abi_version = AKDBG_ABI_VERSION;
+    version.hdr.abi_version = 9;
     version.hdr.command = AKDBG_CMD_GET_VERSION;
     if (ioctl(device_fd, AKDBG_IOC_VERSION, &version) != 0) {
         std::cerr << "AKDBG_IOC_VERSION failed: " << std::strerror(errno) << '\n';
@@ -2933,3 +2916,8 @@ int main(int argc, char** argv) {
     close(lock_fd);
     return 0;
 }
+
+#ifdef AKDBG_BRIDGE_SELF_TEST
+#undef main
+int main() { return BridgeSession::self_test(); }
+#endif

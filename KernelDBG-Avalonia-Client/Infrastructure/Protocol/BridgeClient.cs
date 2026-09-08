@@ -17,6 +17,7 @@ internal sealed class BridgeClient : IAsyncDisposable
     private uint _nextRequestId = 1;
     private ulong? _expectedSessionId;
     private int _closed;
+    public ushort ProtocolVersion { get; private set; } = WireProtocol.PreviousVersion;
 
     public event Action<WireFrame>? EventReceived;
     public event Action<Exception?>? Closed;
@@ -71,7 +72,7 @@ internal sealed class BridgeClient : IAsyncDisposable
                 id = AllocateRequestId();
                 completion = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (!_pending.TryAdd(id, new Pending(command, completion))) throw new InvalidOperationException("Duplicate bridge request id");
-                var bytes = WireProtocol.Encode(new WireFrame(command, id, 0, 0, 0, payload ?? []));
+                var bytes = WireProtocol.Encode(new WireFrame(command, id, 0, 0, 0, payload ?? [], ProtocolVersion));
                 await stream.WriteAsync(bytes, cancellationToken);
                 await stream.FlushAsync(cancellationToken);
             }
@@ -84,7 +85,14 @@ internal sealed class BridgeClient : IAsyncDisposable
             Fail(error, error); throw error;
         }
         catch (BridgeResponseException) { throw; }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException error) when (cancellationToken.IsCancellationRequested)
+        {
+            // A cancelled request may already have changed target state, or left a partial
+            // frame on the stream. Closing the owner connection makes bridge/kernel cleanup
+            // authoritative before another request can race the unknown result.
+            if (id != 0) Fail(error, error);
+            throw;
+        }
         catch when (Volatile.Read(ref _closed) != 0) { throw; }
         catch (Exception error)
         {
@@ -121,6 +129,13 @@ internal sealed class BridgeClient : IAsyncDisposable
 
     private void Dispatch(WireFrame frame)
     {
+        if (frame.Command == WireCommand.Hello && frame.Status == 0 && frame.Payload.Length >= 4)
+        {
+            var offered = BinaryPrimitives.ReadUInt32LittleEndian(frame.Payload);
+            if (offered is not (WireProtocol.Version or WireProtocol.PreviousVersion))
+                throw new WireProtocolException($"Unsupported bridge protocol {offered}");
+            ProtocolVersion = (ushort)offered;
+        }
         if (_expectedSessionId is ulong expected && frame.SessionId != expected)
             throw new WireProtocolException("Bridge session id did not match authenticated session");
         if (frame.Flags.HasFlag(FrameFlags.Event) || frame.RequestId == 0) { EventReceived?.Invoke(frame); return; }

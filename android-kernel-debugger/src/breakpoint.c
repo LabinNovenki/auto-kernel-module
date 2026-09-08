@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
+/* Custom build services may ignore Kbuild ccflags-y. Keep every function in
+ * this translation unit safe for task/perf context without borrowing NEON. */
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute push (__attribute__((target("no-neon,no-fp-armv8"))), apply_to = function)
+#endif
 #include <linux/bug.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/jiffies.h>
@@ -12,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/task_work.h>
 #include <asm/debug-monitors.h>
+#include <asm/fpsimd.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include "akdbg_internal.h"
@@ -44,6 +50,78 @@ static LIST_HEAD(breakpoints);
 static DEFINE_MUTEX(breakpoints_lock);
 static atomic_t next_handle = ATOMIC_INIT(1);
 static atomic64_t next_sequence = ATOMIC64_INIT(0);
+static u32 capture_options;
+
+int akdbg_set_capture_options(u32 flags)
+{
+	if (flags & ~AKDBG_CAPTURE_SIMD)
+		return -EINVAL;
+	if ((flags & AKDBG_CAPTURE_SIMD) && !akdbg_simd_available())
+		return -EOPNOTSUPP;
+	WRITE_ONCE(capture_options, flags);
+	return 0;
+}
+
+/* Only call at the sleepable return-to-user boundary, never from perf/NMI. */
+static void akdbg_capture_simd(struct akdbg_breakpoint *slot,
+			       struct akdbg_event *event)
+{
+	slot->simd.flags = 0;
+	if (!(READ_ONCE(capture_options) & AKDBG_CAPTURE_SIMD))
+		return;
+	akdbg_preserve_user_simd();
+	BUILD_BUG_ON(sizeof(slot->simd.vregs) !=
+		     sizeof(current->thread.uw.fpsimd_state.vregs));
+	memcpy(slot->simd.vregs, current->thread.uw.fpsimd_state.vregs,
+	       sizeof(slot->simd.vregs));
+	/* SVE saves vector data separately. Materialize only the low 128 bits;
+	 * do not modify the task's FP type, SVE state or live vector registers. */
+	if (current->thread.fp_type == FP_STATE_SVE) {
+		unsigned int vq = sve_vq_from_vl(thread_get_cur_vl(&current->thread));
+		unsigned int i;
+		if (!current->thread.sve_state || !vq)
+			return;
+		for (i = 0; i < 32; i++)
+			memcpy(slot->simd.vregs[i], (char *)current->thread.sve_state +
+			       SVE_SIG_ZREG_OFFSET(vq, i) - SVE_SIG_REGS_OFFSET, 16);
+	}
+	slot->simd.fpsr = current->thread.uw.fpsimd_state.fpsr;
+	slot->simd.fpcr = current->thread.uw.fpsimd_state.fpcr;
+	slot->simd.flags = AKDBG_EVENT_REGS_SIMD;
+	event->reg_flags |= AKDBG_EVENT_REGS_SIMD;
+}
+
+int akdbg_get_stop_simd(struct file *owner, struct akdbg_stop_simd *request)
+{
+	struct akdbg_breakpoint *slot;
+	int ret = -ENOENT;
+	mutex_lock(&breakpoints_lock);
+	list_for_each_entry(slot, &breakpoints, node) {
+		if (slot->handle != request->handle)
+			continue;
+		if (slot->owner != owner) {
+			ret = -EPERM;
+			break;
+		}
+		mutex_lock(&slot->control_lock);
+		if (atomic_read(&slot->detached) ||
+		    atomic_read(&slot->state) != AKDBG_BP_STOPPED) {
+			ret = -EAGAIN;
+		} else if (!slot->simd.flags) {
+			ret = -ENODATA;
+		} else {
+			request->flags = slot->simd.flags;
+			memcpy(request->vregs, slot->simd.vregs, sizeof(request->vregs));
+			request->fpsr = slot->simd.fpsr;
+			request->fpcr = slot->simd.fpcr;
+			ret = 0;
+		}
+		mutex_unlock(&slot->control_lock);
+		break;
+	}
+	mutex_unlock(&breakpoints_lock);
+	return ret;
+}
 
 #define AKDBG_HANDOFF_POLL_MS 50U
 
@@ -390,6 +468,8 @@ static void akdbg_bp_work_run(struct callback_head *callback)
 		atomic_set(&slot->state, AKDBG_BP_DISABLED);
 		break;
 	}
+	if (park)
+		akdbg_capture_simd(slot, &work->event);
 	mutex_unlock(&slot->control_lock);
 
 	if (park)
@@ -462,6 +542,9 @@ void akdbg_run_prepared_watch_stop(struct akdbg_breakpoint *slot)
 	if (!slot || IS_ERR(slot))
 		return;
 	akdbg_capture_event(slot, task_pt_regs(current), &event);
+	mutex_lock(&slot->control_lock);
+	akdbg_capture_simd(slot, &event);
+	mutex_unlock(&slot->control_lock);
 	event.event_flags |= AKDBG_EVENT_STOPPED |
 		AKDBG_EVENT_BREAKPOINT_DISABLED;
 	akdbg_event_push(&event);
@@ -994,3 +1077,7 @@ unlock_slot:
 	kfree(patch); /* NULL if handed to task_work */
 	return ret;
 }
+
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang attribute pop
+#endif
