@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <dlfcn.h>
 
 static volatile uint64_t counter;
 _Atomic uint64_t shared_counter;
@@ -16,9 +17,7 @@ static void *counter_worker(void *arg)
 {
     (void)arg;
     if (future_count) {
-        // A lifecycle-driven userspace installer has a documented race window.
-        // This barrier lets the test measure coverage after installation.
-        usleep(100000);
+        // No artificial grace period: the first child instruction may hit.
         for (unsigned i = 0; i < future_count; i++) trace_checkpoint();
         return NULL;
     }
@@ -38,6 +37,17 @@ int main(int argc, char **argv)
     const unsigned count = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 5200;
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("pid=%d checkpoint=0x%" PRIxPTR "\n", getpid(), (uintptr_t)&trace_checkpoint);
+    if (argc > 3 && strcmp(argv[2], "module") == 0) {
+        usleep(argc > 4 ? (unsigned)strtoul(argv[4], NULL, 10) : 2000000);
+        void *library = dlopen(argv[3], RTLD_NOW);
+        if (!library) return 3;
+        void (*checkpoint)(void) = (void (*)(void))dlsym(library, "module_checkpoint");
+        if (!checkpoint) return 4;
+        checkpoint();
+        dlclose(library);
+        sleep(3);
+        return 0;
+    }
     pthread_t worker;
     const int threaded = argc > 2;
     if (threaded && strcmp(argv[2], "future") == 0) future_count = count;

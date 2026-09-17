@@ -78,20 +78,19 @@ private fun KernelDebuggerApp() {
             if (rootState != RootAccessState.Granted) {
                 moduleState = KernelModuleState.Failed("请先获取 Root 权限")
             } else {
-                moduleState = KernelModuleState.Installing
+                moduleState = KernelModuleState.Installing(moduleState.selection)
                 moduleState = KernelModuleManager.install(context.applicationContext)
             }
         }
     }
     LaunchedEffect(Unit) {
         requestRoot()
-        moduleState = KernelModuleManager.check()
     }
     LaunchedEffect(rootState) {
         while (true) {
-            pcStatus = if (rootState == RootAccessState.Granted) PcDebuggerConnection.readStatus() else PcDebuggerStatus()
+            pcStatus = if (rootState == RootAccessState.Granted) PcDebuggerConnection.readStatus(context.applicationContext) else PcDebuggerStatus()
             if (moduleState !is KernelModuleState.Installing && moduleState !is KernelModuleState.Failed) {
-                moduleState = KernelModuleManager.check()
+                moduleState = KernelModuleManager.check(context.applicationContext, rootState == RootAccessState.Granted)
             }
             delay(2_000)
         }
@@ -223,19 +222,32 @@ private fun ModuleCard(state: KernelModuleState, rootGranted: Boolean, onInstall
                 Dot(ready)
                 Spacer(Modifier.width(9.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("AKDBG 内核模块", color = Ink, fontWeight = FontWeight.Bold)
+                    Text(state.selection?.module?.displayName ?: "Android Kernel Debugger", color = Ink, fontWeight = FontWeight.Bold)
                     Text(
                         when (state) {
-                            KernelModuleState.Checking -> "正在检测 /proc/modules…"
-                            KernelModuleState.NotInstalled -> "尚未加载"
-                            KernelModuleState.Installing -> "正在调用 init_module 加载…"
-                            KernelModuleState.Ready -> "模块已加载，调试接口已就绪"
+                            KernelModuleState.Checking -> "正在识别内核版本与模块状态…"
+                            is KernelModuleState.RequiresRoot -> "已选择匹配模块，等待 Root 授权后查询状态"
+                            is KernelModuleState.NotInstalled -> "已自动选择匹配模块，尚未加载"
+                            is KernelModuleState.Installing -> "正在验证并加载所选模块…"
+                            is KernelModuleState.Ready -> "模块已加载，调试接口已就绪"
+                            is KernelModuleState.Unsupported -> "当前内核没有兼容模块"
                             is KernelModuleState.Failed -> state.summary
                         },
                         color = if (ready) Green700 else InkMuted,
                         fontSize = 12.sp
                     )
                 }
+            }
+            state.selection?.let { selection ->
+                Spacer(Modifier.height(9.dp))
+                Text(selection.description, color = Green700, fontSize = 11.sp)
+                Text("设备：${selection.device.release}", color = InkMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                Text("构建：${selection.module.vermagic.substringBefore(' ')}", color = InkMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+            }
+            if (state is KernelModuleState.Unsupported) {
+                Spacer(Modifier.height(9.dp))
+                Text(state.reason, color = Color(0xFF9A3E32), fontSize = 11.sp)
+                Text("${state.device.release} · ${state.device.machine}", color = InkMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
             }
             if (state is KernelModuleState.NotInstalled || state is KernelModuleState.Failed) {
                 Spacer(Modifier.height(12.dp))

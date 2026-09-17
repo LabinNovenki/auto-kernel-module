@@ -127,6 +127,7 @@ public sealed class TraceTransportTests
     [Theory]
     [InlineData(9)]
     [InlineData(10)]
+    [InlineData(11)]
     public void Reader_accepts_current_and_previous_wire_versions(int version)
     {
         var encoded = WireProtocol.Encode(new WireFrame(WireCommand.Ping, 1, 0, 0, 0, []));
@@ -136,7 +137,7 @@ public sealed class TraceTransportTests
 
     [Theory]
     [InlineData(8)]
-    [InlineData(11)]
+    [InlineData(12)]
     public void Reader_rejects_unsupported_wire_versions(int version)
     {
         var encoded = WireProtocol.Encode(new WireFrame(WireCommand.Ping, 1, 0, 0, 0, []));

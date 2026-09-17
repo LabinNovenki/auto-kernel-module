@@ -1,4 +1,5 @@
 using System.Text.Json;
+using KernelDBG.Avalonia.Client.Infrastructure.Protocol;
 using KernelDBG.Avalonia.Client.Models;
 
 namespace KernelDBG.Mcp.Server.Runtime;
@@ -15,6 +16,7 @@ public sealed partial class KernelDbgAgentHost
     private readonly Dictionary<uint, string> _vmTraceRoles = [];
     private readonly HashSet<uint> _vmOwnedWatches = [];
     private readonly Dictionary<string, BreakpointHit> _vmCleanupPendingStops = [];
+    private readonly HashSet<uint> _vmReleasedTraceBreakpoints = [];
     private uint[] _vmNativeTraceBreakpoints = [];
     private bool _vmNativeTraceStopped = true;
     private KernelDbgTraceCleanupResult? _vmLastCleanup;
@@ -25,6 +27,10 @@ public sealed partial class KernelDbgAgentHost
     public async Task<object> LaunchProfileAsync(KernelDbgLaunchProfile profile, TimeSpan timeout, CancellationToken cancellationToken)
     {
         EnsureConnected();
+        using var operation = EnterExclusiveOperation("launch profile");
+        if (profile.PauseAt is not ("exec" or "user_entry")) throw new ArgumentException("pauseAt must be exec or user_entry");
+        if (profile.PauseAt == "user_entry" && (!profile.StartupStop || !profile.OpenProcess))
+            throw new ArgumentException("user_entry requires startupStop=true and openProcess=true");
         if (string.IsNullOrWhiteSpace(profile.Executable)) throw new ArgumentException("executable is required", nameof(profile));
         EarlyAttachRule? watch = null;
         if (profile.StartupStop)
@@ -39,7 +45,13 @@ public sealed partial class KernelDbgAgentHost
                 profile.Environment, profile.UseSetsid, profile.UseNohup, profile.CleanupExisting, profile.StdoutPath, profile.StderrPath, cancellationToken).ConfigureAwait(false);
             if (watch is null)
                 return new { launch_profile = profile, launcher_pid = launch.LauncherPid, launch.Stdout, launch.Stderr, process_open = false };
-            var stopped = await WaitForStartupStopAsync(watch.Id, profile.OpenProcess, timeout, ["x0", "x1", "pstate"], cancellationToken).ConfigureAwait(false);
+            var stopped = await WaitForStartupStopAsync(watch.Id, profile.OpenProcess, timeout, ["x0", "x1", "pstate"], cancellationToken, launch.LauncherPid).ConfigureAwait(false);
+            if (profile.PauseAt == "user_entry")
+            {
+                BreakpointHit execStop;
+                lock (_eventLock) execStop = _stopped.Values.Single(hit => hit.LogicalId == watch.Id);
+                stopped = await AdvanceToUserEntryAsync(execStop, timeout, cancellationToken).ConfigureAwait(false);
+            }
             return new { launch_profile = profile, watch_id = watch.Id, launcher_pid = launch.LauncherPid, launch.Stdout, launch.Stderr, stopped };
         }
         catch
@@ -52,18 +64,16 @@ public sealed partial class KernelDbgAgentHost
     public async Task<object> SetBreakpointBatchAsync(IReadOnlyList<KernelDbgBreakpointSpec> specs, CancellationToken cancellationToken)
     {
         EnsureProcessOpen();
-        if (specs.Count is < 1 or > 32) throw new ArgumentOutOfRangeException(nameof(specs), "breakpoints must contain 1..32 items");
+        using var operationLease = EnterExclusiveOperation("batch breakpoint install");
+        if (specs.Count is < 1 or > BreakpointLimits.BatchRequestSize) throw new ArgumentOutOfRangeException(nameof(specs), "breakpoints must contain 1..64 items (batch request size, independent of CPU slots)");
         var regions = await Session.ListMemoryRegionsAsync(cancellationToken).ConfigureAwait(false);
-        var existing = await Session.ListBreakpointsAsync(cancellationToken).ConfigureAwait(false);
-        var maximum = Connection!.Bridge.MaxBreakpoints;
+        var maximum = Connection!.Bridge.PerfHandleBudget;
         var result = new List<object>();
-        var installed = existing.Count;
         foreach (var spec in specs)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                if (maximum > 0 && installed >= maximum) throw new InvalidOperationException($"Breakpoint capacity exhausted ({maximum})");
                 var runtime = ResolveBreakpointAddress(spec, regions, out var moduleBase, out var staticAddress);
                 if (spec.CaptureProfile is not null) ResolveCaptureProfile(new(Profile: spec.CaptureProfile));
                 var scope = spec.ThreadScope switch
@@ -91,19 +101,30 @@ public sealed partial class KernelDbgAgentHost
                     _vmOwnedBreakpoints[record.Id] = spec;
                     if (!_vmNativeTraceStopped && spec.Role is not null) _vmTraceRoles[record.Id] = spec.Role;
                 }
-                installed++;
-                result.Add(new { installed = true, breakpoint_id = record.Id, logical_id = record.Id, runtime_address = McpJson.Hex(runtime),
+                result.Add(new { installed = true, index = result.Count, status = 0, errno = 0, breakpoint_id = record.Id, logical_id = record.Id, runtime_address = McpJson.Hex(runtime),
                     static_address = McpJson.Hex(staticAddress), module_base = moduleBase is null ? null : McpJson.Hex(moduleBase.Value),
                     type = record.Type.ToString(), length = record.Length, all_threads = record.AllThreads,
-                    perf_handle_count = record.ThreadIds.Count, capture_profile = spec.CaptureProfile, role = spec.Role, thread_scope = scope.ToString() });
+                    perf_handle_count = record.ThreadIds.Count, capture_profile = spec.CaptureProfile, role = spec.Role,
+                    thread_scope = scope switch { BreakpointThreadScope.Exact => "exact", BreakpointThreadScope.AllCurrent => "all_current", _ => "all_current_and_future" } });
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception error) { result.Add(new { installed = false, error = error.Message, address = spec.Address, address_mode = spec.AddressMode, module = spec.Module }); }
+            catch (Exception error)
+            {
+                var status = error is BridgeResponseException response ? response.Status : error is ArgumentException or FormatException or OverflowException ? -22 : -5;
+                result.Add(new { installed = false, index = result.Count, status, errno = -status,
+                    error_code = status == -28 ? "ENOSPC" : status == -22 ? "EINVAL" : status == -3 ? "ESRCH" : status == -116 ? "ESTALE" : "INSTALL_FAILED",
+                    error = error.Message, address = spec?.Address, address_mode = spec?.AddressMode, module = spec?.Module });
+            }
         }
         var breakpoints = await Session.ListBreakpointsAsync(cancellationToken).ConfigureAwait(false);
-        return new { results = result, hardware_resources = new { max_breakpoints = maximum, installed = breakpoints.Count,
+        return new { results = result, breakpoint_resources = new {
+            hardware_slots_known = Connection.Bridge.ExecuteHardwareSlots is not null && Connection.Bridge.WatchpointHardwareSlots is not null,
+            execute_hardware_slots = Connection.Bridge.ExecuteHardwareSlots,
+            watchpoint_hardware_slots = Connection.Bridge.WatchpointHardwareSlots,
+            hardware_slots_scope = "per_cpu; perf enforces per_thread allocation; other perf users also consume slots",
+            batch_request_limit = BreakpointLimits.BatchRequestSize, logical_breakpoint_limit = BreakpointLimits.LogicalBreakpoints, perf_handle_budget = maximum,
             logical_breakpoints = breakpoints.Count, perf_handles = breakpoints.Sum(item => item.ThreadIds.Count),
-            remaining = Math.Max(0L, (long)maximum - breakpoints.Count) } };
+            perf_handles_remaining_upper_bound = Math.Max(0L, (long)maximum - breakpoints.Sum(item => item.ThreadIds.Count)) } };
     }
 
     public async Task<object> StartVmTraceAsync(KernelDbgTraceSessionOptions options, CancellationToken cancellationToken)
@@ -162,17 +183,36 @@ public sealed partial class KernelDbgAgentHost
     {
         EnsureConnected();
         await Session.StopTraceSessionAsync(cancellationToken).ConfigureAwait(false);
-        RetireNativeTraceStops();
+        await RetireNativeTraceStopsAsync(cancellationToken).ConfigureAwait(false);
         await CleanupVmTraceResourcesAsync(CancellationToken.None).ConfigureAwait(false);
         return ProjectTraceStatus(await Session.TraceSessionStatusAsync(cancellationToken).ConfigureAwait(false));
     }
 
-    private void RetireNativeTraceStops()
+    private async Task RetireNativeTraceStopsAsync(CancellationToken token)
     {
-        _vmNativeTraceStopped = true;
-        BreakpointHit[] stops;
-        lock (_eventLock) stops = _stopped.Values.Where(hit => _vmNativeTraceBreakpoints.Contains(hit.LogicalId)).ToArray();
-        foreach (var stop in stops) RetireStopEvent(stop);
+        var live = (await Session.ListBreakpointsAsync(token).ConfigureAwait(false)).Select(item => item.Id).ToHashSet();
+        RetireNativeTraceStops(live);
+    }
+
+    internal void RetireNativeTraceStops(IReadOnlySet<uint> liveBreakpoints)
+    {
+        lock (_eventLock)
+        {
+            // After successful StopTrace, the live list confirms which handles
+            // were torn down: a newly installed stage might not have been
+            // captured/owned by native trace yet. Its worker can still publish a previously
+            // dequeued STOPPED event after that response. Keep the released
+            // logical IDs until disconnect so that event cannot recreate a
+            // stop, including after another job starts on the same connection.
+            _vmNativeTraceStopped = true;
+            _vmReleasedTraceBreakpoints.UnionWith(_vmNativeTraceBreakpoints.Where(id => !liveBreakpoints.Contains(id)));
+            foreach (var key in _stopped.Where(item => _vmReleasedTraceBreakpoints.Contains(item.Value.LogicalId)).Select(item => item.Key).ToArray())
+                _stopped.Remove(key);
+            foreach (var key in _vmCleanupPendingStops.Where(item => _vmReleasedTraceBreakpoints.Contains(item.Value.LogicalId)).Select(item => item.Key).ToArray())
+                _vmCleanupPendingStops.Remove(key);
+            _events.RemoveAll(hit => hit.IsStopped && _vmReleasedTraceBreakpoints.Contains(hit.LogicalId));
+        }
+        SignalEventChanged();
     }
 
     public async Task<object> VmBreakpointCoverageAsync(CancellationToken cancellationToken)
@@ -218,8 +258,8 @@ public sealed partial class KernelDbgAgentHost
                 if (breakpointSummary is not null)
                 {
                     using var batch = JsonDocument.Parse(McpJson.Serialize(breakpointSummary));
-                    if (batch.RootElement.GetProperty("results").EnumerateArray().Any(item => !item.GetProperty("installed").GetBoolean()))
-                        throw new InvalidOperationException("One or more batch breakpoints failed; the target remains paused until cleanup");
+                    if (!batch.RootElement.GetProperty("results").EnumerateArray().Any(item => item.GetProperty("installed").GetBoolean()))
+                        throw new InvalidOperationException("No batch breakpoint could be installed");
                 }
             },
             async token =>
@@ -275,7 +315,8 @@ public sealed partial class KernelDbgAgentHost
     internal async Task ContinueVmTraceStartupStopsAsync(CancellationToken cancellationToken)
     {
         BreakpointHit[] stops;
-        lock (_eventLock) stops = _stopped.Values.Where(hit => hit.IsEarlyStop && _vmOwnedWatches.Contains(hit.LogicalId)).ToArray();
+        lock (_eventLock) stops = _stopped.Values.Where(hit => (hit.IsEarlyStop && _vmOwnedWatches.Contains(hit.LogicalId)) ||
+            (_vmOwnedBreakpoints.TryGetValue(hit.LogicalId, out var spec) && spec.Role == "user_entry")).ToArray();
         foreach (var hit in stops)
         {
             await Session.ResumeBreakpointAsync(hit.LogicalId, hit.Tid, BreakpointResumeAction.Continue, cancellationToken).ConfigureAwait(false);
@@ -297,7 +338,7 @@ public sealed partial class KernelDbgAgentHost
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var token = timeout.Token;
             if (_session is not null && _vmTraceSessionId is not null && !_vmNativeTraceStopped)
-                try { await Session.StopTraceSessionAsync(token).ConfigureAwait(false); RetireNativeTraceStops(); }
+                try { await Session.StopTraceSessionAsync(token).ConfigureAwait(false); await RetireNativeTraceStopsAsync(token).ConfigureAwait(false); }
                 catch (Exception error) { errors.Add($"trace_stop: {error.Message}"); }
             BreakpointHit[] stops;
             lock (_eventLock)
@@ -324,11 +365,26 @@ public sealed partial class KernelDbgAgentHost
             foreach (var id in watches)
                 try
                 {
-                    if (liveWatches is null || liveWatches.Contains(id)) await Session.ClearWatchAsync(id, token).ConfigureAwait(false);
+                    if (liveWatches is null || liveWatches.Contains(id))
+                    {
+                        if (Connection?.Bridge.KernelAbi >= 11 && Connection.Bridge.ProtocolVersion >= 11)
+                        {
+                            var matched = await Session.ClearWatchStatusAsync(id, token).ConfigureAwait(false);
+                            if (matched)
+                            {
+                                BreakpointHit? hit;
+                                lock (_eventLock) hit = _stopped.Values.FirstOrDefault(hit => hit.LogicalId == id);
+                                hit ??= await WaitForStopAsync(id, null, TimeSpan.FromSeconds(3), token).ConfigureAwait(false);
+                                lock (_eventLock) _vmCleanupPendingStops[StopId(hit)] = hit;
+                            }
+                        }
+                        else await Session.ClearWatchAsync(id, token).ConfigureAwait(false);
+                    }
                     lock (_eventLock) _vmOwnedWatches.Remove(id);
                 }
                 catch (Exception error) { errors.Add($"watch {id}: {error.Message}"); }
             var remainingStops = new List<string>();
+            lock (_eventLock) stops = _vmCleanupPendingStops.Values.ToArray();
             foreach (var stop in stops)
                 try
                 {

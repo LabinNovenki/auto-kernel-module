@@ -84,7 +84,7 @@ public sealed class DebugJobDeviceTests
             }
         host.CancelDebugJob(cancellationId);
         var cancelled = await WaitAsync(host, cancellationId);
-        Assert.Equal("cancelled", cancelled["state"]!.GetValue<string>());
+        Assert.True(cancelled["state"]!.GetValue<string>() == "cancelled", cancelled.ToJsonString());
         Assert.True(cancelled["cleanup"]!["complete"]!.GetValue<bool>(), cancelled.ToJsonString());
         Assert.Empty(host.GetStops());
         Assert.Empty(await host.ListBreakpointsAsync(CancellationToken.None));

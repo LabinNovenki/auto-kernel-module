@@ -16,6 +16,7 @@ internal enum WireCommand : ushort
     TraceSessionStop = 43, TraceSessionExport = 44,
     BreakpointCoverage = 45,
     TraceSessionMaps = 46,
+    BreakpointCapacity = 47, UserEntry = 48, AddScopedWatch = 49, ClearWatchStatus = 50,
     BreakpointHit = 0x8001,
     WatchExpired = 0x8002,
     TraceEvent = 0x8003,
@@ -38,7 +39,7 @@ internal sealed class BridgeResponseException(int status, string message) : Exce
 internal static class WireProtocol
 {
     public const uint Magic = 0x4742444b;
-    public const ushort Version = 10;
+    public const ushort Version = 11;
     public const ushort PreviousVersion = 9;
     public const int HeaderSize = 32;
     public const int MaxPayload = 8 * 1024 * 1024;
@@ -65,7 +66,7 @@ internal static class WireProtocol
         if (header.Length != HeaderSize) throw new WireProtocolException("Truncated bridge frame header");
         if (BinaryPrimitives.ReadUInt32LittleEndian(header[..4]) != Magic) throw new WireProtocolException("Invalid bridge frame magic");
         var version = BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(4, 2));
-        if (version is not (Version or PreviousVersion)) throw new WireProtocolException($"Unsupported bridge protocol {version}");
+        if (version is not (Version or 10 or PreviousVersion)) throw new WireProtocolException($"Unsupported bridge protocol {version}");
         var declared = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(16, 4));
         if (declared > MaxPayload || declared != payload.Length) throw new WireProtocolException("Invalid bridge payload length");
         return new WireFrame(

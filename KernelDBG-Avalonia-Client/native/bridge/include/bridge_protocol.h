@@ -7,7 +7,8 @@
 namespace akdbg {
 
 constexpr std::uint32_t kWireMagic = 0x4742444bU;
-constexpr std::uint16_t kWireVersion = 10;
+constexpr std::uint16_t kWireVersion = 11;
+constexpr std::size_t kMaxLogicalBreakpoints = 64;
 constexpr std::uint32_t kMaxPayload = 8U * 1024U * 1024U;
 constexpr std::size_t kAuthTokenSize = 32;
 constexpr std::uint32_t kResponseFlag = 1U << 0;
@@ -43,6 +44,7 @@ enum class Command : std::uint16_t {
     TraceSessionExport = 44,
     BreakpointCoverage = 45,
     TraceSessionMaps = 46,
+    BreakpointCapacity = 47, UserEntry = 48, AddScopedWatch = 49, ClearWatchStatus = 50,
     BreakpointHit = 0x8001,
     WatchExpired = 0x8002,
     TraceEvent = 0x8003,

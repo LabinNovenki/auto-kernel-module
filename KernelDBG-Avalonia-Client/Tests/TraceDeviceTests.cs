@@ -26,7 +26,7 @@ public sealed class TraceDeviceTests
         await adb.HardenRootFileAsync(device.Serial, "0500", targetRemote);
         var connection = await session.ConnectAsync(device.Serial);
         Assert.Equal(256u, connection.Bridge.EventCapacity);
-        Assert.Equal(64u, connection.Bridge.MaxBreakpoints);
+        Assert.Equal(64u, connection.Bridge.PerfHandleBudget);
         var hits = Channel.CreateUnbounded<BreakpointHit>();
         session.BreakpointHit += hit => hits.Writer.TryWrite(hit);
         var reports = new List<object>();

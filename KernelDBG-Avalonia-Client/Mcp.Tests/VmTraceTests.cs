@@ -9,6 +9,29 @@ namespace KernelDBG.Mcp.Server.Tests;
 
 public sealed class VmTraceTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Connection_reports_physical_slots_separately_from_software_budget(bool known)
+    {
+        var info = new ConnectionInfo(new("serial", DeviceState.Device, "model", "product", "device", null),
+            new(known ? 11u : 10u, known ? 11u : 10u, 0, 262144, 64, 256, "kernel", "model",
+                known ? 6u : null, known ? 4u : null), 1234);
+        var projection = typeof(KernelDbgAgentHost).GetMethod("ProjectConnection", BindingFlags.Static | BindingFlags.NonPublic)!;
+        using var json = JsonDocument.Parse(McpJson.Serialize(projection.Invoke(null, [info])));
+        var bridge = json.RootElement.GetProperty("bridge");
+        Assert.False(bridge.TryGetProperty("max_breakpoints", out _));
+        Assert.Equal(64, bridge.GetProperty("perf_handle_budget").GetInt32());
+        Assert.Equal(64, bridge.GetProperty("batch_request_limit").GetInt32());
+        Assert.Equal(known, bridge.GetProperty("hardware_slots_known").GetBoolean());
+        if (known)
+        {
+            Assert.Equal(6, bridge.GetProperty("execute_hardware_slots").GetInt32());
+            Assert.Equal(4, bridge.GetProperty("watchpoint_hardware_slots").GetInt32());
+        }
+        else Assert.False(bridge.TryGetProperty("execute_hardware_slots", out _));
+    }
+
     internal static TraceEvent Event(ulong sequence = 1) => new(sequence, 100, 7, 8, 9, 10,
         0x1234, 0x1234, 0x2000, 0, false, Enumerable.Range(0, 31).Select(x => (ulong)x).ToArray(),
         0x60000000, 0x3000, [new(0x2000, 0x2000, 0x3000, 4, 4, 0, "rw-p", "", [0xde, 0xad, 0xbe, 0xef])]);

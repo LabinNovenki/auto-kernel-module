@@ -241,7 +241,7 @@ public sealed class McpServerTests
                 "kerneldbg_startup_watch_clear", "kerneldbg_startup_wait", "kerneldbg_startup_launch_and_wait", "kerneldbg_trace_start", "kerneldbg_trace_status",
                 "kerneldbg_trace_wait", "kerneldbg_trace_cancel", "kerneldbg_library_inject", "kerneldbg_launch_profile_run", "kerneldbg_breakpoint_batch_set", "kerneldbg_trace_session_create", "kerneldbg_trace_session_status", "kerneldbg_trace_session_events", "kerneldbg_trace_session_stop", "kerneldbg_trace_session_export", "kerneldbg_batch_trace_run", "kerneldbg_lifecycle_events",
                 "kerneldbg_job_start", "kerneldbg_job_status", "kerneldbg_job_events", "kerneldbg_job_export", "kerneldbg_job_cancel", "kerneldbg_job_repair",
-                "kerneldbg_breakpoint_coverage",
+                "kerneldbg_breakpoint_coverage", "kerneldbg_attach_wait_module",
             ];
             Assert.Equal(expectedNames.Order(), names.Order());
             Assert.Contains("kerneldbg_trace_start", names);
@@ -250,6 +250,11 @@ public sealed class McpServerTests
             Assert.Contains("kerneldbg_startup_watch_add", names);
             Assert.Contains("kerneldbg_memory_search_first", names);
             Assert.Contains("kerneldbg_library_inject", names);
+            var launch = tools.Single(tool => tool.GetProperty("name").GetString() == "kerneldbg_launch_profile_run");
+            Assert.Equal("exec", launch.GetProperty("inputSchema").GetProperty("properties")
+                .GetProperty("launch_profile").GetProperty("properties").GetProperty("pauseAt").GetProperty("default").GetString());
+            var moduleWait = tools.Single(tool => tool.GetProperty("name").GetString() == "kerneldbg_attach_wait_module");
+            Assert.True(moduleWait.GetProperty("inputSchema").GetProperty("properties").TryGetProperty("resume_startup_stop", out _));
 
             var trace = tools.Single(tool => tool.GetProperty("name").GetString() == "kerneldbg_trace_start");
             var required = trace.GetProperty("inputSchema").GetProperty("required").EnumerateArray()

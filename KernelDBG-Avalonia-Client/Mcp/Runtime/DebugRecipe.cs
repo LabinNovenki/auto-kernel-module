@@ -60,6 +60,7 @@ public static class DebugRecipeJson
             if (recipe.Target.Launch is not { StartupStop: true, OpenProcess: true } launch)
                 throw new ArgumentException("launch requires launch profile with startup_stop=true and open_process=true");
             ValidateExecutable(launch.Executable);
+            if (launch.PauseAt is not ("exec" or "user_entry")) throw new ArgumentException("pause_at must be exec or user_entry");
             if (launch.CleanupExisting) throw new ArgumentException("recipe launch cleanup_existing is not allowed; jobs own only their launched target");
             if (recipe.Target.Pid is not null || recipe.Target.ProcessName is not null || recipe.Target.ProcessStartTimeTicks is not null)
                 throw new ArgumentException("launch target must not contain attach selectors");
@@ -84,7 +85,7 @@ public static class DebugRecipeJson
         foreach (var stage in recipe.Stages)
         {
             if (stage is null || string.IsNullOrWhiteSpace(stage.Name) || !stageNames.Add(stage.Name)) throw new ArgumentException("stage names must be nonempty and unique");
-            if (stage.Breakpoints is not { Length: > 0 and <= 32 }) throw new ArgumentException("each stage must contain 1..32 breakpoints");
+            if (stage.Breakpoints is not { Length: > 0 and <= BreakpointLimits.BatchRequestSize }) throw new ArgumentException("each stage must contain 1..64 breakpoints");
             if (stage.TriggerHits < 1 || stage.TriggerHits > recipe.MaxEvents || stage.MaxDurationMs is < 1 or > 3600000)
                 throw new ArgumentException("Invalid stage trigger_hits/max_duration_ms");
             foreach (var breakpoint in stage.Breakpoints)

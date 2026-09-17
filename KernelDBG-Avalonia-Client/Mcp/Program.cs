@@ -33,7 +33,7 @@ builder.Services
         options.ServerInfo = new()
         {
             Name = "kerneldbg-mcp",
-            Version = "1.1.0",
+            Version = "1.2.0",
         };
     })
     .WithStdioServerTransport()

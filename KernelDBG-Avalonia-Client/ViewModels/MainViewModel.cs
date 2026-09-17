@@ -325,7 +325,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public string FontScaleText => $"{FontScale}%";
     public string ConnectionStatusText => IsConnected ? "调试通道已就绪" : "未连接";
     public string FooterStatus => CurrentPage == "settings" ? $"设置 · 界面 · {FontScale}%" :
-        Connection is null ? "ADB disconnected" : $"{Connection.Device.Serial} · ABI {Connection.Bridge.KernelAbi} / Wire {Connection.Bridge.ProtocolVersion} · BP {Connection.Bridge.MaxBreakpoints} / Ring {Connection.Bridge.EventCapacity} · {Connection.Bridge.KernelRelease}";
+        Connection is null ? "ADB disconnected" : $"{Connection.Device.Serial} · ABI {Connection.Bridge.KernelAbi} / Wire {Connection.Bridge.ProtocolVersion} · CPU X {Connection.Bridge.ExecuteHardwareSlots?.ToString() ?? "?"} / W {Connection.Bridge.WatchpointHardwareSlots?.ToString() ?? "?"} · Perf budget {Connection.Bridge.PerfHandleBudget} / Ring {Connection.Bridge.EventCapacity} · {Connection.Bridge.KernelRelease}";
     public string DeviceCountText => $"发现 {Devices.Count} 台设备";
     public string ProcessCountText => $"{FilteredProcesses.Count} 个进程";
     public string RegionCountText => $"{Regions.Count} 个区域";

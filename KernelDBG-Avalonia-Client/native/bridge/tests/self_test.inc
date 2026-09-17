@@ -3,6 +3,29 @@
         int sockets[2];
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return 1;
         try {
+            const auto process_context = read_file("/proc/thread-self/attr/current", 4096);
+            const auto socket_context = read_file("/proc/thread-self/attr/sockcreate", 4096);
+            const auto socket_name = "kerneldbg_native_socket_" + std::to_string(getpid());
+            const int server = create_server(socket_name);
+            require(server >= 0, "ADB listening socket creation failed");
+            require(read_file("/proc/thread-self/attr/current", 4096) == process_context,
+                "ADB socket creation changed the bridge process context");
+            require(read_file("/proc/thread-self/attr/sockcreate", 4096) == socket_context,
+                "ADB socket creation did not restore sockcreate context");
+            const int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            require(client >= 0, "ADB socket client fixture failed");
+            sockaddr_un address{}; address.sun_family = AF_UNIX;
+            std::memcpy(address.sun_path + 1, socket_name.data(), socket_name.size());
+            require(connect(client, reinterpret_cast<sockaddr*>(&address),
+                static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + socket_name.size())) == 0,
+                "ADB socket client connection failed");
+            if (getuid() == 0 && !process_context.empty()) {
+                char peer_context[4096]{}; socklen_t length = sizeof(peer_context) - 1;
+                require(getsockopt(client, SOL_SOCKET, SO_PEERSEC, peer_context, &length) == 0,
+                    "Cannot query ADB socket security label");
+                require(std::string(peer_context) == kAdbSocketContext, "ADB socket has the wrong SELinux label");
+            }
+            close(client); close(server);
             akdbg_version version{}; version.kernel_abi = AKDBG_ABI_VERSION;
             BridgeSession session(sockets[0], -1, version, {}, 123);
             session.wire_version_ = 10;
@@ -133,7 +156,7 @@
             if (!child_exited) { kill(child, SIGKILL); waitpid(child, &child_status, 0); }
             require(child_exited && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 21,
                 "disconnect watchdog did not terminate a stuck cleanup within 5 seconds");
-            std::cout << "native trace tests passed: wire9/10, 5000 events, cursor replay/consume/export, sticky gap, drop delta, base64, safe paths, stream/hybrid, SHA256 vectors/page dedup, fsync/rename, healthy/stalled disconnect watchdog; synthetic_elapsed_us=" << elapsed << '\n';
+            std::cout << "native trace tests passed: isolated ADB socket label/context restoration, wire9/10, 5000 events, cursor replay/consume/export, sticky gap, drop delta, base64, safe paths, stream/hybrid, SHA256 vectors/page dedup, fsync/rename, healthy/stalled disconnect watchdog; synthetic_elapsed_us=" << elapsed << '\n';
             close(sockets[1]);
         } catch (const std::exception& error) {
             std::cerr << "native trace regression failed: " << error.what() << '\n'; close(sockets[0]); close(sockets[1]); return 1;

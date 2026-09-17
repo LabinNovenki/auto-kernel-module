@@ -12,6 +12,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     private readonly ILogger<KernelDbgAgentHost> _logger;
     private readonly SemaphoreSlim _stateGate = new(1, 1);
     private int _exclusiveOperation;
+    private readonly AsyncLocal<ExclusiveLease?> _operationLease = new();
     private readonly object _eventLock = new();
     private readonly List<BreakpointHit> _events = [];
     private readonly Dictionary<(uint LogicalId, int Tid), BreakpointHit> _stopped = [];
@@ -249,6 +250,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     private IDisposable EnterExclusiveOperation(string operation)
     {
         EnsureDebugJobAccess();
+        if (_operationLease.Value is { Active: true }) return new NestedOperation();
         if (Interlocked.CompareExchange(ref _exclusiveOperation, 1, 0) != 0)
             throw new InvalidOperationException($"Cannot start {operation}: another target-mutating operation is active");
         if (_traceJob is { IsTerminal: false })
@@ -256,12 +258,15 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
             Volatile.Write(ref _exclusiveOperation, 0);
             throw new InvalidOperationException($"Cannot start {operation}: Trace owns execution control");
         }
-        return new ExclusiveLease(this);
+        return _operationLease.Value = new ExclusiveLease(this);
     }
+
+    private sealed class NestedOperation : IDisposable { public void Dispose() { } }
 
     private sealed class ExclusiveLease(KernelDbgAgentHost owner) : IDisposable
     {
         private KernelDbgAgentHost? _owner = owner;
+        public bool Active => _owner is not null;
         public void Dispose()
         {
             var value = Interlocked.Exchange(ref _owner, null);
@@ -276,6 +281,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
     {
         lock (_eventLock)
         {
+            if (hit.IsStopped && _vmReleasedTraceBreakpoints.Contains(hit.LogicalId)) return;
             if (hit.IsStopped) _stopped[(hit.LogicalId, hit.Tid)] = hit;
             if (hit.IsAutoResumed || hit.IsExternalDebuggerHandoff)
             {
@@ -395,6 +401,7 @@ public sealed partial class KernelDbgAgentHost : IAsyncDisposable
             _events.Clear();
             _stopped.Clear();
             _activeBreakpointIds.Clear();
+            _vmReleasedTraceBreakpoints.Clear();
             _lifecycleEvents.Clear();
         }
     }

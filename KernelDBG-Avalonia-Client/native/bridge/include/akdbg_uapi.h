@@ -3,14 +3,20 @@
 #define AKDBG_BRIDGE_UAPI_WRAPPER_H
 
 /* Compile against the kernel module's canonical UAPI, never a copied ABI. */
-#include "../../../../android-kernel-debugger/include/uapi/akdbg.h"
+#include "../../../../android-kernel-debugger-6.12/include/uapi/akdbg.h"
 
 #ifdef __cplusplus
 #include <cstddef>
 
 static_assert(sizeof(void*) == 8, "AKDBG bridge is an ARM64-only binary");
 static_assert(sizeof(unsigned long) == 8, "AKDBG ioctl ABI requires a 64-bit userspace");
-static_assert(AKDBG_ABI_VERSION == 10);
+static_assert(AKDBG_ABI_VERSION == 11);
+static_assert(sizeof(akdbg_breakpoint_capacity) == 32);
+static_assert(sizeof(akdbg_scoped_watch) == 176);
+static_assert(AKDBG_IOC_BREAKPOINT_CAPACITY == 0xC020DB12UL);
+static_assert(AKDBG_IOC_SET_FUTURE_BREAKPOINT == 0xC028DB13UL);
+static_assert(AKDBG_IOC_ADD_SCOPED_WATCH == 0xC0B0DB14UL);
+static_assert(AKDBG_IOC_CLEAR_WATCH_STATUS == 0xC018DB15UL);
 static_assert(sizeof(akdbg_capture_options) == 24);
 static_assert(sizeof(akdbg_stop_simd) == 544);
 static_assert(offsetof(akdbg_stop_simd, vregs) == 24);

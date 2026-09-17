@@ -8,6 +8,10 @@ internal sealed class DebugRecipeJob
     private string _state = "queued";
     private string? _stage;
     private string? _error;
+    private readonly List<object> _breakpointInstallResults = [];
+    internal void RecordBreakpointInstall(string stage, object result)
+    { lock (_gate) _breakpointInstallResults.Add(new { stage, result }); }
+    internal object[] BreakpointInstallResults { get { lock (_gate) return _breakpointInstallResults.ToArray(); } }
     private object? _cleanup;
     private object? _integrity;
     private object? _disconnectedStops;
@@ -86,6 +90,7 @@ internal sealed class DebugRecipeJob
                     retention_policy = "stream", index_entries = count },
                 integrity = _integrity, cleanup = _cleanup, error = _error, owned_stops = ownedStops,
                 last_known_stops_at_disconnect = _disconnectedStops,
+                breakpoint_install_results = _breakpointInstallResults.ToArray(),
                 next_action = _state switch { "completed" => "kerneldbg_job_export", "failed" => "inspect error, cleanup and owned_stops; correct recipe and start a new run", "cancelled" => "inspect cleanup before starting a new run", _ => "kerneldbg_job_status or kerneldbg_job_cancel" } };
         }
     }

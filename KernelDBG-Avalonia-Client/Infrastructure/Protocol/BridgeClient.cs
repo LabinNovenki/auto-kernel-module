@@ -132,7 +132,7 @@ internal sealed class BridgeClient : IAsyncDisposable
         if (frame.Command == WireCommand.Hello && frame.Status == 0 && frame.Payload.Length >= 4)
         {
             var offered = BinaryPrimitives.ReadUInt32LittleEndian(frame.Payload);
-            if (offered is not (WireProtocol.Version or WireProtocol.PreviousVersion))
+            if (offered is not (WireProtocol.Version or 10 or WireProtocol.PreviousVersion))
                 throw new WireProtocolException($"Unsupported bridge protocol {offered}");
             ProtocolVersion = (ushort)offered;
         }

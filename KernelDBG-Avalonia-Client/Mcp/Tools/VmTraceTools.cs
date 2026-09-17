@@ -7,6 +7,13 @@ namespace KernelDBG.Mcp.Server.Tools;
 [McpServerToolType]
 public static class VmTraceTools
 {
+    [McpServerTool, Description("Attach by PID or unique process name, register a PID-identity-scoped module watch before inspecting maps, and optionally install deferred breakpoints. Returns load_stopped or already_loaded; already_loaded does not imply a pause. A load stop remains stopped until explicit continue.")]
+    public static async Task<string> kerneldbg_attach_wait_module(KernelDbgAgentHost host, string module,
+        int? pid = null, string? process_name = null, KernelDbgBreakpointSpec[]? breakpoints = null,
+        int timeout_seconds = 90, bool resume_startup_stop = false, CancellationToken cancellationToken = default)
+        => McpJson.Serialize(await host.AttachWaitModuleAsync(pid, process_name, module, breakpoints,
+            TimeSpan.FromSeconds(Math.Clamp(timeout_seconds, 1, 300)), cancellationToken, resume_startup_stop));
+
     [McpServerTool, Description("Launch a root native target from a structured profile. Paths are restricted to /data/local/tmp and /data/adb; argv, environment and working_directory are validated separately.")]
     public static async Task<string> kerneldbg_launch_profile_run(KernelDbgAgentHost host, KernelDbgLaunchProfile launch_profile, int timeout_seconds = 90, CancellationToken cancellationToken = default)
         => McpJson.Serialize(await host.LaunchProfileAsync(launch_profile, TimeSpan.FromSeconds(Math.Clamp(timeout_seconds, 1, 300)), cancellationToken));

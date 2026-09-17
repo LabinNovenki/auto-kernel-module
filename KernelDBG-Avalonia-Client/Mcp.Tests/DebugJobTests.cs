@@ -94,6 +94,81 @@ public sealed class DebugJobTests
         Assert.True(job.IsTerminal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Native_trace_stop_ack_prevents_late_events_from_recreating_cleanup_stops(bool eventArrivesBeforeAck)
+    {
+        await using var host = new KernelDbgAgentHost(NullLogger<KernelDbgAgentHost>.Instance);
+        var stopped = new BreakpointHit(10, 90, 1, 0x1000, 0x1000, 0x2000, 123, 123,
+            BreakpointType.Execute, BreakpointEventFlags.Stopped, false);
+        SetHostField(host, "_vmNativeTraceBreakpoints", new uint[] { 10 });
+        SetHostField(host, "_vmNativeTraceStopped", false);
+        if (eventArrivesBeforeAck)
+        {
+            host.BufferBreakpointEvent(stopped);
+            var pending = (Dictionary<string, BreakpointHit>)typeof(KernelDbgAgentHost)
+                .GetField("_vmCleanupPendingStops", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(host)!;
+            pending[KernelDbgAgentHost.StopId(stopped)] = stopped;
+        }
+        host.RetireNativeTraceStops(new HashSet<uint>()); // Successful StopTrace acknowledgement and empty native breakpoint list.
+        host.BufferBreakpointEvent(stopped with { Sequence = 91 });
+        Assert.Empty(host.GetStops());
+        // With no bridge initialized, attempting a redundant Resume would
+        // deterministically fail cleanup; released stop IDs must be absent.
+        var cleanup = await host.CleanupVmTraceResourcesAsync(CancellationToken.None);
+        Assert.True(cleanup.Complete, string.Join("; ", cleanup.Errors));
+        Assert.Empty(cleanup.RemainingStops);
+    }
+
+    [Fact]
+    public async Task Previous_trace_late_stop_is_ignored_while_new_trace_and_watch_stops_are_preserved()
+    {
+        await using var host = new KernelDbgAgentHost(NullLogger<KernelDbgAgentHost>.Instance);
+        SetHostField(host, "_vmNativeTraceBreakpoints", new uint[] { 10 });
+        host.RetireNativeTraceStops(new HashSet<uint>());
+        SetHostField(host, "_vmNativeTraceBreakpoints", new uint[] { 20 });
+        SetHostField(host, "_vmNativeTraceStopped", false);
+        var stopped = new BreakpointHit(10, 90, 1, 0x1000, 0x1000, 0x2000, 123, 123,
+            BreakpointType.Execute, BreakpointEventFlags.Stopped, false);
+        host.BufferBreakpointEvent(stopped);
+        host.BufferBreakpointEvent(stopped with { LogicalId = 20, Sequence = 91 });
+        host.BufferBreakpointEvent(stopped with { LogicalId = 30, Sequence = 92,
+            EventFlags = BreakpointEventFlags.Stopped | BreakpointEventFlags.EarlyStop, StopReason = EarlyStopReason.NativeExec });
+        var stops = host.GetStops().Select(stop => JsonNode.Parse(McpJson.Serialize(stop))!["stop_id"]!.GetValue<string>()).ToArray();
+        Assert.Equal(new[] { "stop:91", "stop:92" }, stops);
+    }
+
+    [Fact]
+    public async Task Newly_installed_breakpoint_reenables_its_stop_identity()
+    {
+        await using var host = new KernelDbgAgentHost(NullLogger<KernelDbgAgentHost>.Instance);
+        SetHostField(host, "_vmNativeTraceBreakpoints", new uint[] { 10 });
+        host.RetireNativeTraceStops(new HashSet<uint>());
+        host.TrackActiveBreakpoint(10);
+        host.BufferBreakpointEvent(new(10, 90, 1, 0x1000, 0x1000, 0x2000, 123, 123,
+            BreakpointType.Execute, BreakpointEventFlags.Stopped, false));
+        Assert.Single(host.GetStops());
+    }
+
+    [Fact]
+    public async Task Breakpoint_still_live_after_trace_ack_preserves_stop_and_cleanup_failure_evidence()
+    {
+        await using var host = new KernelDbgAgentHost(NullLogger<KernelDbgAgentHost>.Instance);
+        SetHostField(host, "_vmNativeTraceBreakpoints", new uint[] { 10, 20 });
+        host.RetireNativeTraceStops(new HashSet<uint> { 20 });
+        var owned = (Dictionary<uint, KernelDbgBreakpointSpec>)typeof(KernelDbgAgentHost)
+            .GetField("_vmOwnedBreakpoints", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(host)!;
+        owned[20] = new("0x1000");
+        host.BufferBreakpointEvent(new(20, 91, 1, 0x1000, 0x1000, 0x2000, 123, 123,
+            BreakpointType.Execute, BreakpointEventFlags.Stopped, false));
+        Assert.Single(host.GetStops());
+        var cleanup = await host.CleanupVmTraceResourcesAsync(CancellationToken.None);
+        Assert.False(cleanup.Complete);
+        Assert.Equal(new uint[] { 20 }, cleanup.RemainingBreakpoints);
+        Assert.Equal(new[] { "stop:91" }, cleanup.RemainingStops);
+    }
+
     private static ProcessMetadata ProcessIdentity(int pid, ulong start) => new(pid, pid, 1, 0, 0, start,
         "R", "native-target", "native-target", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, "/data/local/tmp/native-target", "test");
     private static void SetHostField(KernelDbgAgentHost host, string name, object value)

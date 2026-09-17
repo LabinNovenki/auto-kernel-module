@@ -68,6 +68,13 @@ internal sealed class DebugSession : IAsyncDisposable
                 var hello = await bridge.AuthenticateAsync(deployment.Token, cancellationToken);
                 if (earlyClose is not null) throw earlyClose;
                 var info = ParseBridgeInfo(hello);
+                if (info.ProtocolVersion >= 11 && info.KernelAbi >= 11)
+                {
+                    var caps = new WireReader(await bridge.RequestAsync(WireCommand.BreakpointCapacity, cancellationToken: cancellationToken));
+                    var execute = caps.U32(); var watchpoint = caps.U32(); var budget = caps.U32(); caps.Done();
+                    info = info with { ExecuteHardwareSlots = execute == 0 ? null : execute,
+                        WatchpointHardwareSlots = watchpoint == 0 ? null : watchpoint, PerfHandleBudget = budget };
+                }
                 _bridge = bridge; _deployment = deployment; _connectedDevice = device;
                 ClearSelectedProcess();
                 LastConnectionDiagnostic = null;
@@ -605,6 +612,16 @@ internal sealed class DebugSession : IAsyncDisposable
         return result;
     }
 
+    public async Task<EarlyAttachRule> AddScopedModuleWatchAsync(int pid, ulong startTime, string module, uint timeoutMs, CancellationToken cancellationToken)
+    {
+        var bridge = RequireBridge();
+        if (bridge.ProtocolVersion < 11) throw new NotSupportedException("Scoped module watches require Wire 11");
+        var payload = new WireWriter().U32((uint)EarlyAttachWatchType.Library).U32(uint.MaxValue)
+            .U32(timeoutMs).U32(0).String(module).I32(pid).U64(startTime).Build();
+        var reader = new WireReader(await bridge.RequestAsync(WireCommand.AddScopedWatch, payload, cancellationToken: cancellationToken));
+        var watch = ReadWatch(reader); reader.Done(); return watch;
+    }
+
     public async Task ClearWatchAsync(uint id, CancellationToken cancellationToken = default)
     {
         if (id == 0) throw new ArgumentOutOfRangeException(nameof(id));
@@ -612,6 +629,13 @@ internal sealed class DebugSession : IAsyncDisposable
             WireCommand.ClearWatch,
             new WireWriter().U32(id).Build(),
             cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> ClearWatchStatusAsync(uint id, CancellationToken cancellationToken)
+    {
+        var reader = new WireReader(await RequireBridge().RequestAsync(WireCommand.ClearWatchStatus,
+            new WireWriter().U32(id).Build(), cancellationToken: cancellationToken));
+        var matched = reader.U32() != 0; reader.Done(); return matched;
     }
 
     public async Task<IReadOnlyList<EarlyAttachRule>> ListWatchesAsync(CancellationToken cancellationToken = default)
@@ -687,15 +711,23 @@ internal sealed class DebugSession : IAsyncDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<ulong> GetUserEntryAsync(CancellationToken cancellationToken)
+    {
+        var bridge = RequireBridge();
+        if (bridge.ProtocolVersion < 11) throw new NotSupportedException("user_entry requires Wire 11");
+        var reader = new WireReader(await bridge.RequestAsync(WireCommand.UserEntry, cancellationToken: cancellationToken));
+        var entry = reader.U64(); reader.Done(); return entry;
+    }
+
     private static BridgeInfo ParseBridgeInfo(byte[] payload)
     {
         var reader = new WireReader(payload);
         var result = new BridgeInfo(reader.U32(), reader.U32(), reader.U32(), reader.U32(), reader.U32(), reader.U32(), reader.String(), reader.String());
         reader.Done();
-        if (result.ProtocolVersion is not (WireProtocol.Version or WireProtocol.PreviousVersion))
+        if (result.ProtocolVersion is not (WireProtocol.Version or 10 or WireProtocol.PreviousVersion))
             throw new WireProtocolException($"Unsupported bridge protocol {result.ProtocolVersion}");
-        if (result.KernelAbi is not (9 or 10)) throw new WireProtocolException($"Unsupported kernel ABI {result.KernelAbi}; expected 9 or 10");
-        if (result.MaxRead == 0 || result.MaxRead > MaximumMemoryReadLength || result.MaxBreakpoints == 0 || result.EventCapacity == 0)
+        if (result.KernelAbi is not (9 or 10 or 11)) throw new WireProtocolException($"Unsupported kernel ABI {result.KernelAbi}; expected 9, 10 or 11");
+        if (result.MaxRead == 0 || result.MaxRead > MaximumMemoryReadLength || result.PerfHandleBudget == 0 || result.EventCapacity == 0)
             throw new WireProtocolException("Bridge returned invalid capabilities");
         return result;
     }

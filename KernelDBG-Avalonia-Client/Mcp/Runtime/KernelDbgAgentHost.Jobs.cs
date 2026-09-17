@@ -141,7 +141,7 @@ public sealed partial class KernelDbgAgentHost
                 _connection.Bridge.KernelAbi, _connection.Bridge.ProtocolVersion,
                 new { recipe = recipe.Name, recipe.Target, parent_run_id = recipe.ParentRunId, snapshot_revision = recipe.SnapshotRevision });
             var scheduler = new DebugRecipeStageScheduler(recipe);
-            await InstallDebugStageAsync(scheduler.Current, installed, token).ConfigureAwait(false);
+            await InstallDebugStageAsync(job, scheduler.Current, installed, token).ConfigureAwait(false);
             foreach (var item in installed) knownBreakpoints[item.Key] = (item.Value, scheduler.Current.Name);
             // The client deliberately owns resume. No next-stage instruction executes between clearing
             // the old breakpoints (PRESERVE_STOPPED), installing the next stage and explicit resume.
@@ -217,7 +217,7 @@ public sealed partial class KernelDbgAgentHost
                         if (!scheduler.Advance()) finished = true;
                         else
                         {
-                            await InstallDebugStageAsync(scheduler.Current, installed, token).ConfigureAwait(false);
+                            await InstallDebugStageAsync(job, scheduler.Current, installed, token).ConfigureAwait(false);
                             foreach (var item in installed) knownBreakpoints[item.Key] = (item.Value, scheduler.Current.Name);
                             maps = await Session.ListMemoryRegionsAsync(CancellationToken.None).ConfigureAwait(false);
                             mapsRevision++;
@@ -328,6 +328,7 @@ public sealed partial class KernelDbgAgentHost
                     if (integrity["reasons"] is null) integrity["reasons"] = reasons;
                     header["integrity"] = integrity.DeepClone();
                     header["capture_profile"] = JsonSerializer.SerializeToNode(recipe.Stages, DebugRecipeJson.Options);
+                    header["breakpoint_install_results"] = JsonSerializer.SerializeToNode(job.BreakpointInstallResults);
                     header["snapshot_revision"] = recipe.SnapshotRevision;
                     header["parent_run_id"] = recipe.ParentRunId;
                     header["page_encoding"] = "sha256-relative-binary";
@@ -383,9 +384,10 @@ public sealed partial class KernelDbgAgentHost
         lock (_eventLock) startup = _stopped.Values.Single(hit => hit.LogicalId == watch.Id && hit.IsEarlyStop);
         job.BindTarget(startup.Pid, startup.ProcessStartTimeTicks);
         await OpenProcessAsync(startup.Pid, startup.ProcessStartTimeTicks, CancellationToken.None).ConfigureAwait(false);
+        if (profile.PauseAt == "user_entry") await AdvanceToUserEntryAsync(startup, timeout, token).ConfigureAwait(false);
     }
 
-    private async Task InstallDebugStageAsync(DebugRecipeStage stage, Dictionary<uint, DebugRecipeBreakpoint> installed, CancellationToken token)
+    private async Task InstallDebugStageAsync(DebugRecipeJob job, DebugRecipeStage stage, Dictionary<uint, DebugRecipeBreakpoint> installed, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (stage.ClearPrevious)
@@ -393,9 +395,8 @@ public sealed partial class KernelDbgAgentHost
             foreach (var id in installed.Keys.ToArray()) await ClearBreakpointAsync(id, CancellationToken.None).ConfigureAwait(false);
             installed.Clear();
         }
-        if ((uint)(installed.Count + stage.Breakpoints.Length) > _connection!.Bridge.MaxBreakpoints)
-            throw new InvalidOperationException("Stage exceeds the bridge's reported breakpoint capacity");
         var result = await SetBreakpointBatchAsync(stage.Breakpoints.Select(item => item.Location with { CaptureProfile = null, Role = item.Role }).ToArray(), CancellationToken.None).ConfigureAwait(false);
+        job.RecordBreakpointInstall(stage.Name, result);
         using var json = JsonDocument.Parse(McpJson.Serialize(result));
         var rows = json.RootElement.GetProperty("results").EnumerateArray().ToArray();
         var errors = new List<string>();
@@ -404,7 +405,7 @@ public sealed partial class KernelDbgAgentHost
             if (rows[index].GetProperty("installed").GetBoolean()) installed[rows[index].GetProperty("breakpoint_id").GetUInt32()] = stage.Breakpoints[index];
             else errors.Add($"{stage.Breakpoints[index].Name}: {rows[index].GetProperty("error").GetString()}");
         }
-        if (errors.Count != 0) throw new InvalidOperationException("Stage breakpoint install failed: " + string.Join("; ", errors));
+        if (installed.Count == 0) throw new InvalidOperationException("No stage breakpoint installed: " + string.Join("; ", errors));
         _vmNativeTraceBreakpoints = [.. _vmNativeTraceBreakpoints.Union(installed.Keys)];
     }
 

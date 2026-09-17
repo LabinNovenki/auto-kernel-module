@@ -143,7 +143,11 @@ public sealed partial class KernelDbgAgentHost
 
     internal void TrackActiveBreakpoint(uint breakpointId)
     {
-        lock (_eventLock) _activeBreakpointIds.Add(breakpointId);
+        lock (_eventLock)
+        {
+            _activeBreakpointIds.Add(breakpointId);
+            _vmReleasedTraceBreakpoints.Remove(breakpointId);
+        }
     }
 
     internal void UntrackActiveBreakpoint(uint breakpointId)
@@ -320,10 +324,15 @@ public sealed partial class KernelDbgAgentHost
         await Session.ClearWatchAsync(id, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<object> WaitForStartupStopAsync(uint logicalId, bool openProcess, TimeSpan timeout, IEnumerable<string>? registerNames, CancellationToken cancellationToken)
+    public async Task<object> WaitForStartupStopAsync(uint logicalId, bool openProcess, TimeSpan timeout, IEnumerable<string>? registerNames, CancellationToken cancellationToken, int? expectedPid = null)
     {
         var hit = await WaitForStopAsync(logicalId, null, timeout, cancellationToken).ConfigureAwait(false);
         if (!hit.IsEarlyStop) throw new InvalidOperationException($"Breakpoint {logicalId} stopped for a non-startup reason");
+        if (expectedPid is not null && hit.Pid != expectedPid)
+        {
+            if (hit.IsStopped) await RecoverStartupStopAsync(hit).ConfigureAwait(false);
+            throw new InvalidOperationException($"Startup watch matched PID {hit.Pid}, but launcher PID was {expectedPid}; refusing to attach to another launch");
+        }
         var healthFailure = !hit.IsStopped || hit.IsAutoResumed || hit.IsExternalDebuggerHandoff
             ? "Startup watch did not retain execution control of the target thread"
             : hit.ProcessStartTimeTicks == 0

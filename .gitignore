@@ -94,3 +94,56 @@ KernelDBG-Avalonia-Client/resources/android/**/akdbg-bridge
 # ============================================================
 .DS_Store
 Thumbs.db
+
+# ============================================================
+# 文档、交付报告和中间记录（仅本地保留）
+# ============================================================
+*.md
+*.markdown
+*.rst
+*.txt
+*.doc
+*.docx
+*.pdf
+# 构建系统需要的文本配置不是文档
+!CMakeLists.txt
+!requirements*.txt
+!cfi_blacklist.txt
+
+# ============================================================
+# 交付包、临时构建目录和测试结果
+# ============================================================
+/.mcp-*/
+/.trace-*/
+delivery/
+delivery-*/
+test-results/
+TestResults/
+coverage/
+*.trx
+*.coverage
+*.coveragexml
+*.lcov
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+
+# ============================================================
+# 本地测试执行/交付脚本；保留源码与产品构建工具
+# 不统一忽略 *.py / *.ps1 / scripts/，避免屏蔽 compile_client.py、
+# hybrid_trace_worker.py、内核构建与校验工具、NDK 构建脚本。
+# ============================================================
+test*.ps1
+*-tests.ps1
+test*.sh
+*-tests.sh
+test*.bat
+test_*.py
+test-*.py
+*_test.py
+*-tests.py
+/scripts/smoke-delivery.py
+/scripts/archive-delivery.py
+/scripts/build-delivery.ps1

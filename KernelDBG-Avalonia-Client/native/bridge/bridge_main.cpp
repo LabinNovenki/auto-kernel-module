@@ -48,6 +48,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <set>
 
 namespace {
 
@@ -58,6 +59,9 @@ std::atomic<bool> g_stop{false};
 constexpr int kSocketTimeoutSeconds = 5;
 constexpr const char* kBridgeLockPath = "/data/local/tmp/.akdbg-bridge.lock";
 constexpr const char* kConnectionStatePath = "/data/local/tmp/kerneldbg_pc_connected";
+constexpr const char* kAdbSocketContext = "u:r:adbd:s0";
+
+int create_server(const std::string& socket_name);
 
 void signal_handler(int) {
     g_stop.store(true);
@@ -234,7 +238,7 @@ bool receive_frame(int fd, IncomingFrame* frame) {
     frame->header.payload_size = le32toh(wire.payload_size);
     frame->header.flags = le32toh(wire.flags);
     frame->header.session_id = le64toh(wire.session_id);
-    if (frame->header.magic != akdbg::kWireMagic || (frame->header.version != akdbg::kWireVersion && frame->header.version != 9) ||
+    if (frame->header.magic != akdbg::kWireMagic || (frame->header.version != akdbg::kWireVersion && frame->header.version != 10 && frame->header.version != 9) ||
         frame->header.payload_size > akdbg::kMaxPayload) {
         errno = EPROTO;
         return false;
@@ -927,7 +931,7 @@ public:
         hello.u32(version_.kernel_abi);
         hello.u32(version_.feature_flags);
         hello.u32(AKDBG_MAX_READ);
-        hello.u32(AKDBG_MAX_BREAKPOINTS);
+        hello.u32(AKDBG_PERF_HANDLE_BUDGET);
         hello.u32(AKDBG_EVENT_CAPACITY);
         struct utsname kernel{};
         hello.string(uname(&kernel) == 0 ? kernel.release : "unknown");
@@ -968,6 +972,30 @@ private:
         try {
             Reader reader(frame.payload);
             switch (static_cast<Command>(frame.header.command)) {
+                case Command::BreakpointCapacity: {
+                    reader.done();
+                    akdbg_breakpoint_capacity caps{};
+                    initialize_header(caps.hdr, AKDBG_CMD_BREAKPOINT_CAPACITY);
+                    if (version_.kernel_abi < 11 || ioctl(device_fd_, AKDBG_IOC_BREAKPOINT_CAPACITY, &caps) != 0)
+                        throw BridgeError(version_.kernel_abi < 11 ? -ENOTSUP : -errno, "query CPU breakpoint slots");
+                    Writer response;
+                    response.u32(caps.execute_slots); response.u32(caps.watchpoint_slots);
+                    response.u32(caps.perf_handle_budget);
+                    send_response(frame.header, 0, response); break;
+                }
+                case Command::UserEntry: {
+                    reader.done();
+                    if (!selected_summary()) throw BridgeError(-ESRCH, "selected process exited");
+                    std::ifstream auxv("/proc/" + std::to_string(selected_pid_) + "/auxv", std::ios::binary);
+                    std::uint64_t pair[2]{}, entry = 0;
+                    while (auxv.read(reinterpret_cast<char*>(pair), sizeof(pair))) {
+                        if (pair[0] == 9) { entry = pair[1]; break; } // AT_ENTRY, relocated by exec
+                        if (pair[0] == 0) break;
+                    }
+                    if (!entry) throw BridgeError(-ENODATA, "ELF AT_ENTRY unavailable");
+                    if (!selected_summary()) throw BridgeError(-ESTALE, "process identity changed");
+                    Writer response; response.u64(entry); send_response(frame.header, 0, response); break;
+                }
                 case Command::Ping:
                     reader.done();
                     send_response(frame.header, 0, Writer{});
@@ -1012,9 +1040,11 @@ private:
                 case Command::ResumeBreakpoint:
                     handle_resume_breakpoint(frame.header, reader);
                     break;
+                case Command::AddScopedWatch:
                 case Command::AddWatch:
                     handle_add_watch(frame.header, reader);
                     break;
+                case Command::ClearWatchStatus:
                 case Command::ClearWatch:
                     handle_clear_watch(frame.header, reader);
                     break;
@@ -1360,7 +1390,7 @@ private:
             reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), data.size()
         };
         errno = 0;
-        const long result = syscall(SYS_process_vm_readv, selected_pid_, &local, 1, &remote, 1, 0);
+        const long result = syscall(SYS_process_vm_readv, selected_pid_.load(), &local, 1, &remote, 1, 0);
         if (result < 0) {
             return {false, 0, -errno, "process_vm_readv process memory"};
         }
@@ -1402,6 +1432,9 @@ private:
                             std::uint32_t type, std::uint32_t length,
                             bool all_threads, std::vector<pid_t> tids,
                             std::optional<std::uint64_t> expected_thread_start = std::nullopt, bool future_threads = false) {
+        if (future_threads && version_.kernel_abi < 11) {
+            send_error(header, -ENOTSUP, "all_current_and_future requires ABI 11 return-to-user barriers"); return;
+        }
         if (!selected_summary()) {
             send_error(header, -ESRCH, "selected process exited or PID was reused");
             return;
@@ -1427,10 +1460,11 @@ private:
             record.length = length;
             record.all_threads = all_threads;
             record.future_threads = future_threads;
-            std::size_t installed_handles = retained_handles_.size();
+            if (breakpoints_.size() >= akdbg::kMaxLogicalBreakpoints) { send_error(header, -ENOSPC, "logical breakpoint limit exhausted"); return; }
+            std::size_t installed_handles = 0; // Retained stop tokens have no perf event.
             for (const auto& item : breakpoints_) installed_handles += item.second.handles.size();
-            if (installed_handles + tids.size() > 64) {
-                send_error(header, -ENOSPC, "breakpoint handle budget exceeds kernel capacity 64"); return;
+            if (installed_handles + tids.size() > AKDBG_PERF_HANDLE_BUDGET) {
+                send_error(header, -ENOSPC, "software perf-handle budget exhausted"); return;
             }
             for (pid_t tid : tids) {
                 const auto before = read_process_summary(tid);
@@ -1440,12 +1474,12 @@ private:
                     break;
                 }
                 akdbg_breakpoint_request request{};
-                initialize_header(request.hdr, AKDBG_CMD_SET_BREAKPOINT);
+                initialize_header(request.hdr, (future_threads && version_.kernel_abi >= 11) ? AKDBG_CMD_SET_FUTURE_BREAKPOINT : AKDBG_CMD_SET_BREAKPOINT);
                 request.tid = tid;
                 request.type = type;
                 request.address = address;
                 request.length = length;
-                if (ioctl(device_fd_, AKDBG_IOC_SET_BREAKPOINT, &request) != 0) {
+                if (ioctl(device_fd_, request.hdr.command == AKDBG_CMD_SET_FUTURE_BREAKPOINT ? AKDBG_IOC_SET_FUTURE_BREAKPOINT : AKDBG_IOC_SET_BREAKPOINT, &request) != 0) {
                     failure = -errno;
                     break;
                 }
@@ -1484,6 +1518,7 @@ private:
                 std::find(trace_.breakpoint_ids.begin(), trace_.breakpoint_ids.end(), record.id) != trace_.breakpoint_ids.end()))
                 trace_.owned_breakpoints.push_back(record.id);
         }
+        if (future_threads) reconcile_future_threads();
         Writer response;
         write_breakpoint(response, record);
         send_response(header, 0, response);
@@ -1658,12 +1693,21 @@ private:
     }
 
     void handle_add_watch(const FrameHeader& header, Reader& reader) {
+        std::lock_guard<std::mutex> publication_lock(breakpoints_mutex_);
         const std::uint32_t type = reader.u32();
         const std::uint32_t uid = reader.u32();
         const std::uint32_t timeout_ms = reader.u32();
         const std::uint32_t flags = reader.u32();
         const std::string pattern = reader.string();
+        const bool scoped = header.command == static_cast<std::uint16_t>(Command::AddScopedWatch);
+        const auto pid = scoped ? reader.i32() : 0;
+        const auto start = scoped ? reader.u64() : 0;
         reader.done();
+        if (scoped) {
+            const auto summary = read_process_summary(pid);
+            if (version_.kernel_abi < 11) throw BridgeError(-ENOTSUP, "scoped watches require ABI 11");
+            if (!summary || summary->start_time_ticks != start) throw BridgeError(-ESTALE, "scoped watch process identity changed");
+        }
         if (type < AKDBG_WATCH_EXEC || type > AKDBG_WATCH_LIBRARY || pattern.empty() ||
             pattern.size() >= AKDBG_WATCH_PATTERN_LEN ||
             (flags & ~AKDBG_WATCH_ALLOW_EXTERNAL_DEBUGGER) != 0 ||
@@ -1680,14 +1724,28 @@ private:
         request.timeout_ms = timeout_ms;
         request.flags = flags;
         std::memcpy(request.pattern, pattern.data(), pattern.size());
-        if (ioctl(device_fd_, AKDBG_IOC_ADD_WATCH, &request) != 0) {
+        akdbg_scoped_watch scoped_request{}; scoped_request.watch = request; scoped_request.pid = pid;
+        initialize_header(scoped_request.watch.hdr, AKDBG_CMD_ADD_SCOPED_WATCH);
+        const int added = scoped ? ioctl(device_fd_, AKDBG_IOC_ADD_SCOPED_WATCH, &scoped_request) : ioctl(device_fd_, AKDBG_IOC_ADD_WATCH, &request);
+        if (scoped) request.handle = scoped_request.watch.handle;
+        if (added != 0) {
             send_error(header, -errno, "add early-attach rule");
             return;
         }
 
+        if (scoped) {
+            const auto summary = read_process_summary(pid);
+            if (!summary || summary->start_time_ticks != start) {
+                akdbg_watch_clear clear{}; initialize_header(clear.hdr, AKDBG_CMD_CLEAR_WATCH_STATUS); clear.handle = request.handle;
+                if (ioctl(device_fd_, AKDBG_IOC_CLEAR_WATCH_STATUS, &clear) == 0 && clear.reserved) {
+                    akdbg_breakpoint_clear stop{}; initialize_header(stop.hdr, AKDBG_CMD_CLEAR_BREAKPOINT); stop.handle = clear.reserved;
+                    ioctl(device_fd_, AKDBG_IOC_CLEAR_BREAKPOINT, &stop);
+                }
+                throw BridgeError(-ESTALE, "scoped watch identity changed during install");
+            }
+        }
         WatchRecord record;
         {
-            std::lock_guard<std::mutex> lock(breakpoints_mutex_);
             record.id = next_logical_id_++;
             record.kernel_handle = request.handle;
             record.type = type;
@@ -1717,18 +1775,19 @@ private:
             record = existing->second;
         }
         akdbg_watch_clear request{};
-        initialize_header(request.hdr, AKDBG_CMD_CLEAR_WATCH);
+        const bool status = header.command == static_cast<std::uint16_t>(Command::ClearWatchStatus);
+        initialize_header(request.hdr, status ? AKDBG_CMD_CLEAR_WATCH_STATUS : AKDBG_CMD_CLEAR_WATCH);
         request.handle = record.kernel_handle;
-        if (ioctl(device_fd_, AKDBG_IOC_CLEAR_WATCH, &request) != 0 && errno != ENOENT) {
+        if (ioctl(device_fd_, status ? AKDBG_IOC_CLEAR_WATCH_STATUS : AKDBG_IOC_CLEAR_WATCH, &request) != 0 && errno != ENOENT) {
             send_error(header, -errno, "clear early-attach rule");
             return;
         }
         {
             std::lock_guard<std::mutex> lock(breakpoints_mutex_);
             watches_.erase(id);
-            watch_handle_to_logical_.erase(record.kernel_handle);
+            if (!status || !request.reserved) watch_handle_to_logical_.erase(record.kernel_handle);
         }
-        send_response(header, 0, Writer{});
+        Writer response; if (status) response.u32(request.reserved); send_response(header, 0, response);
     }
 
     void handle_list_watches(const FrameHeader& header) {
@@ -2031,7 +2090,8 @@ private:
 
     static void initialize_header(akdbg_header& header, std::uint32_t command) {
         header.magic = AKDBG_PROTOCOL_MAGIC;
-        header.abi_version = 9;
+        header.abi_version = command >= AKDBG_CMD_BREAKPOINT_CAPACITY ? 11 :
+            command >= AKDBG_CMD_SET_CAPTURE_OPTIONS ? 10 : 9;
         header.command = command;
     }
 
@@ -2268,6 +2328,9 @@ private:
         if (event.pid != selected_pid_) return;
         std::lock_guard<std::mutex> lock(breakpoints_mutex_);
         if (event.stop_reason == 101) {
+            // A late exit notification must not remove a recycled TID's new handles.
+            const auto live = read_process_summary(event.tid);
+            if (live && live->tgid == selected_pid_ && live->state != "Z" && live->state != "X") return;
             for (auto& [id, bp] : breakpoints_) {
                 (void)id;
                 bp.thread_identities.erase(event.tid); bp.thread_failures.erase(event.tid);
@@ -2303,9 +2366,9 @@ private:
             }
             bp.thread_identities.erase(event.tid);
             if (stale_cleanup_failed) continue;
-            akdbg_breakpoint_request request{}; initialize_header(request.hdr, AKDBG_CMD_SET_BREAKPOINT);
+            akdbg_breakpoint_request request{}; initialize_header(request.hdr, (bp.future_threads && version_.kernel_abi >= 11) ? AKDBG_CMD_SET_FUTURE_BREAKPOINT : AKDBG_CMD_SET_BREAKPOINT);
             request.tid = event.tid; request.address = bp.address; request.type = bp.type; request.length = bp.length;
-            if (ioctl(device_fd_, AKDBG_IOC_SET_BREAKPOINT, &request) != 0) { bp.thread_failures[event.tid] = -errno; continue; }
+            if (ioctl(device_fd_, request.hdr.command == AKDBG_CMD_SET_FUTURE_BREAKPOINT ? AKDBG_IOC_SET_FUTURE_BREAKPOINT : AKDBG_IOC_SET_BREAKPOINT, &request) != 0) { bp.thread_failures[event.tid] = -errno; continue; }
             const auto after = read_process_summary(event.tid);
             if (!after || after->tgid != selected_pid_ || after->start_time_ticks != before->start_time_ticks) {
                 akdbg_breakpoint_clear clear{}; initialize_header(clear.hdr, AKDBG_CMD_CLEAR_BREAKPOINT); clear.handle = request.handle;
@@ -2319,6 +2382,25 @@ private:
         }
     }
 
+    void reconcile_future_threads() {
+        bool enabled = false;
+        std::set<pid_t> tracked;
+        { std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+          for (const auto& [id, bp] : breakpoints_) if (bp.future_threads) {
+              enabled = true;
+              for (const auto& [tid, handle] : bp.handles) tracked.insert(tid);
+          } }
+        if (!enabled || !selected_summary()) return;
+        for (const auto tid : tracked) {
+            akdbg_event event{}; event.pid = selected_pid_; event.tid = tid; event.stop_reason = 101;
+            update_future_thread_breakpoints(event); // checks current /proc identity before pruning
+        }
+        for (const auto tid : list_task_ids(selected_pid_)) {
+            akdbg_event event{}; event.pid = selected_pid_; event.tid = tid; event.stop_reason = 100;
+            update_future_thread_breakpoints(event);
+        }
+    }
+
     void event_loop() {
         // Single reader drains the kernel ring; a bounded blocking queue preserves every event.
         // Capture work and socket writes never run on this thread.
@@ -2327,13 +2409,23 @@ private:
         while (!stopping_.load() && !g_stop.load()) {
             pollfd descriptor{device_fd_, POLLIN, 0};
             const int ready = poll(&descriptor, 1, 100);
-            if (ready < 0) { if (errno == EINTR) continue; break; }
-            if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) break;
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                std::cerr << "kernel event poll failed: " << std::strerror(errno) << '\n';
+                break;
+            }
+            if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                std::cerr << "kernel event poll closed: revents=" << descriptor.revents << '\n';
+                break;
+            }
             if (ready == 0 || (descriptor.revents & POLLIN) == 0) continue;
             akdbg_event event{};
             const ssize_t size = read(device_fd_, &event, sizeof(event));
             if (size < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-            if (size != static_cast<ssize_t>(sizeof(event))) break;
+            if (size != static_cast<ssize_t>(sizeof(event))) {
+                std::cerr << "kernel event read failed: size=" << size << ", errno=" << errno << '\n';
+                break;
+            }
             timespec now{};
             if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
                 const auto current = static_cast<std::uint64_t>(now.tv_sec) * 1000000000ULL + now.tv_nsec;
@@ -2359,6 +2451,7 @@ private:
                 if (stopping_.load()) break;
                 if (work_queue_.empty()) {
                     lock.unlock();
+                    reconcile_future_threads();
                     std::lock_guard<std::mutex> trace_lock(trace_mutex_);
                     if (trace_.active) {
                         if (trace_.stop_on_process_exit && !selected_summary()) finalize_trace_locked("process_exit");
@@ -2408,6 +2501,20 @@ private:
                 if (!send_frame(Command::WatchExpired, 0, 0, akdbg::kEventFlag, payload)) break;
                 continue;
             }
+            if ((event.event_flags & AKDBG_EVENT_EARLY_STOP) && event.stop_reason == AKDBG_STOP_FUTURE_THREAD) {
+                if (event.event_flags & AKDBG_EVENT_AUTO_RESUMED) {
+                    std::lock_guard<std::mutex> lock(breakpoints_mutex_);
+                    for (auto& [id, bp] : breakpoints_) if (bp.future_threads) bp.thread_failures[event.tid] = -ETIMEDOUT;
+                    continue;
+                }
+                auto created = event; created.stop_reason = 100;
+                update_future_thread_breakpoints(created);
+                akdbg_breakpoint_clear release{}; initialize_header(release.hdr, AKDBG_CMD_CLEAR_BREAKPOINT);
+                release.handle = event.handle;
+                if (ioctl(device_fd_, AKDBG_IOC_CLEAR_BREAKPOINT, &release) != 0 && errno != ENOENT)
+                    std::cerr << "future thread barrier release: " << std::strerror(errno) << '\n';
+                continue;
+            }
             if (event.event_flags & AKDBG_EVENT_LIFECYCLE) {
                 update_future_thread_breakpoints(event);
                 std::uint64_t start_time = 0;
@@ -2441,6 +2548,7 @@ private:
                         if (watched == watch_handle_to_logical_.end()) continue;
                         logical_id = watched->second;
                         handle_to_logical_[event.handle] = logical_id;
+                        if (watches_.find(logical_id) == watches_.end()) watch_handle_to_logical_.erase(event.rule_handle);
                     }
                     const auto record = watches_.find(logical_id);
                     if (record != watches_.end()) {
@@ -2556,7 +2664,10 @@ private:
         // Keep a separate reference to this socket so descriptor reuse cannot make
         // the monitor observe an unrelated connection. No target/session lock is used.
         const int monitored_fd = fcntl(client_fd_, F_DUPFD_CLOEXEC, 0);
-        if (monitored_fd < 0) return false;
+        if (monitored_fd < 0) {
+            std::cerr << "disconnect watchdog fd duplication failed: " << std::strerror(errno) << '\n';
+            return false;
+        }
         try {
             watchdog_thread_ = std::thread([this, monitored_fd] {
                 std::optional<std::chrono::steady_clock::time_point> deadline;
@@ -2578,7 +2689,10 @@ private:
                 }
                 close(monitored_fd);
             });
-        } catch (...) { close(monitored_fd); return false; }
+        } catch (const std::exception& error) {
+            std::cerr << "disconnect watchdog startup failed: " << error.what() << '\n';
+            close(monitored_fd); return false;
+        }
         return true;
     }
 
@@ -2609,8 +2723,8 @@ private:
     akdbg_version version_{};
     std::vector<std::uint8_t> token_;
     std::uint64_t session_id_;
-    pid_t selected_pid_ = -1;
-    std::uint64_t selected_start_time_ = 0;
+    std::atomic<pid_t> selected_pid_{-1};
+    std::atomic<std::uint64_t> selected_start_time_{0};
     std::atomic<bool> stopping_{false};
     std::atomic<bool> stop_called_{false};
     std::atomic<bool> cleanup_finished_{false};
@@ -2771,8 +2885,69 @@ bool allowed_peer(int client_fd) {
     return credentials.uid == 0 || credentials.uid == 2000;
 }
 
-int create_server(const std::string& socket_name) {
+std::optional<std::string> read_socket_create_context() {
+    const int fd = open("/proc/thread-self/attr/sockcreate", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return std::nullopt;
+    char context[4096]{};
+    ssize_t size;
+    do { size = read(fd, context, sizeof(context) - 1); } while (size < 0 && errno == EINTR);
+    const int saved_errno = errno;
+    close(fd);
+    if (size < 0) { errno = saved_errno; return std::nullopt; }
+    if (size == static_cast<ssize_t>(sizeof(context) - 1)) { errno = EOVERFLOW; return std::nullopt; }
+    // SELinux returns either an empty value (default policy) or a terminated
+    // context. Preserve the value without changing this thread's process label.
+    return std::string(context, strnlen(context, static_cast<std::size_t>(size)));
+}
+
+bool set_socket_create_context(const std::string& context) {
+    const int fd = open("/proc/thread-self/attr/sockcreate", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    // Match libselinux setsockcreatecon_raw: include NUL for a label; a zero
+    // length write clears the override and restores the policy default.
+    const auto size = context.empty() ? 0U : context.size() + 1;
+    ssize_t written;
+    do { written = write(fd, context.empty() ? nullptr : context.c_str(), size); }
+    while (written < 0 && errno == EINTR);
+    const int saved_errno = errno;
+    close(fd);
+    if (written < 0) { errno = saved_errno; return false; }
+    if (written != static_cast<ssize_t>(size)) { errno = EIO; return false; }
+    return true;
+}
+
+int create_adb_socket() {
+    // Some production Android policies reject adbd -> su connectto. Label only
+    // this listening socket as adbd; the privileged bridge stays in its existing
+    // process domain. UID checks and the per-session token remain mandatory.
+    // Do this before starting any worker, and restore the per-thread override
+    // immediately so future sockets retain their original policy behavior.
+    const auto previous = read_socket_create_context();
+    if (!previous || !set_socket_create_context(kAdbSocketContext)) {
+        const int saved_errno = errno;
+        if (saved_errno != ENOENT && saved_errno != ENOTSUP) {
+            std::cerr << "ADB socket label unavailable; using process socket label: "
+                      << std::strerror(saved_errno) << '\n';
+        }
+        // Preserve working transports on devices without sockcreate support.
+        return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    }
     const int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int socket_errno = errno;
+    if (!set_socket_create_context(*previous)) {
+        const int restore_errno = errno;
+        std::cerr << "restore socket creation context failed: " << std::strerror(restore_errno) << '\n';
+        if (server >= 0) close(server);
+        errno = restore_errno;
+        return -1;
+    }
+    if (server < 0) { errno = socket_errno; return -1; }
+    std::cerr << "ADB listening socket label " << kAdbSocketContext << "; process context unchanged\n";
+    return server;
+}
+
+int create_server(const std::string& socket_name) {
+    const int server = create_adb_socket();
     if (server < 0) return -1;
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
@@ -2780,7 +2955,9 @@ int create_server(const std::string& socket_name) {
     std::memcpy(address.sun_path + 1, socket_name.data(), socket_name.size());
     const socklen_t size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + socket_name.size());
     if (bind(server, reinterpret_cast<sockaddr*>(&address), size) != 0 || listen(server, 1) != 0) {
+        const int saved_errno = errno;
         close(server);
+        errno = saved_errno;
         return -1;
     }
     return server;

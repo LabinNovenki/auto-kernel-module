@@ -2,6 +2,12 @@ using KernelDBG.Avalonia.Client.Models;
 
 namespace KernelDBG.Mcp.Server.Runtime;
 
+internal static class BreakpointLimits
+{
+    internal const int BatchRequestSize = 64;
+    internal const int LogicalBreakpoints = 64;
+}
+
 public sealed record KernelDbgLaunchProfile(
     string Executable,
     string[]? Arguments = null,
@@ -14,7 +20,8 @@ public sealed record KernelDbgLaunchProfile(
     bool UseNohup = true,
     bool CleanupExisting = false,
     string? StdoutPath = null,
-    string? StderrPath = null);
+    string? StderrPath = null,
+    string PauseAt = "exec");
 
 public sealed record KernelDbgBreakpointSpec(
     string Address,

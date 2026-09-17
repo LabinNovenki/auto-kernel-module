@@ -76,7 +76,8 @@ public sealed record AdbDevice(
 
 public sealed record BridgeInfo(
     uint ProtocolVersion, uint KernelAbi, uint FeatureFlags, uint MaxRead,
-    uint MaxBreakpoints, uint EventCapacity, string KernelRelease, string DeviceModel);
+    uint PerfHandleBudget, uint EventCapacity, string KernelRelease, string DeviceModel,
+    uint? ExecuteHardwareSlots = null, uint? WatchpointHardwareSlots = null);
 
 public sealed record ConnectionInfo(AdbDevice Device, BridgeInfo Bridge, int LocalPort);
 

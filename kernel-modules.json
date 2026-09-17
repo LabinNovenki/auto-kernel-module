@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "kernel_abi": 11,
+  "wire_version": 11,
+  "modules": [
+    {
+      "id": "android16-6.12",
+      "display_name": "Android Kernel Debugger 6.12",
+      "kernel_series": "6.12",
+      "android_generation": 16,
+      "architecture": "aarch64",
+      "project_directory": "android-kernel-debugger-6.12",
+      "module_file": "android-kernel-debugger-6.12/akdbg.ko",
+      "uapi_header": "android-kernel-debugger-6.12/include/uapi/akdbg.h"
+    },
+    {
+      "id": "android12-5.10",
+      "display_name": "Android Kernel Debugger 5.10",
+      "kernel_series": "5.10",
+      "android_generation": 12,
+      "architecture": "aarch64",
+      "project_directory": "android-kernel-debugger-5.10",
+      "module_file": "android-kernel-debugger-5.10/akdbg.ko",
+      "uapi_header": "android-kernel-debugger-5.10/include/uapi/akdbg.h"
+    }
+  ]
+}
