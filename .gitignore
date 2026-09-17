@@ -147,3 +147,9 @@ test-*.py
 /scripts/smoke-delivery.py
 /scripts/archive-delivery.py
 /scripts/build-delivery.ps1
+
+# 正式安装入口需要随源码发布；其它中间文档仍忽略。
+!/README.md
+!/AGENTS.md
+!/INSTALL_AGENT.md
+*.ko.pending
