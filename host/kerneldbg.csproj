@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Version>1.2.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>KernelDBG</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Tests/**/*.cs" />
+    <InternalsVisibleTo Include="KernelDBG.Cli.Tests" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.2" />
+    <PackageReference Include="Gee.External.Capstone" Version="2.3.0" />
+    <EmbeddedResource Include="Tools/hybrid_trace_worker.py" LogicalName="hybrid_trace_worker.py" />
+    <EmbeddedResource Include="../kernel-modules.json" LogicalName="kernel-modules.json" />
+    <EmbeddedResource Include="$(HybridWorkerBinary)" LogicalName="kerneldbg-hybrid-worker" Condition="'$(HybridWorkerBinary)' != ''" />
+    <EmbeddedResource Include="$(BridgeBinary)" LogicalName="akdbg-bridge" Condition="'$(BridgeBinary)' != ''" />
+  </ItemGroup>
+</Project>

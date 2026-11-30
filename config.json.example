@@ -2,10 +2,9 @@
     "server": "http://localhost:9000",
     "timeout": 120,
     "verbose": false,
-    "_comment_ssh_tunnel": "ssh_port/ssh_user/ssh_key 留 null 时让 OpenSSH 走 ~/.ssh/config，推荐 devcloud 场景使用",
     "ssh_tunnel": {
         "enabled": false,
-        "ssh_host": "labinzhao-any1.devcloud.woa.com",
+        "ssh_host": "build-host.example.com",
         "ssh_port": null,
         "ssh_user": null,
         "remote_host": "127.0.0.1",
